@@ -1023,6 +1023,32 @@ mod tests {
     }
 
     #[test]
+    fn live_1_uses_selected_4_live_during_rate_limit_then_recovers() {
+        let catalog: Value = serde_json::from_str(include_str!("catalog.json")).unwrap();
+        let entries = catalog["gemini_model_info"].as_array().unwrap();
+        let ids: Vec<_> = entries.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(catalog["gemini_models"], json!(ids));
+        assert_eq!(&ids[..2], &["gemini-live-1", "gemini-4-live"]);
+        let profile = Profile {
+            engine: "gemini".into(),
+            gemini_models: vec!["gemini-live-1".into(), "gemini-4-live".into()],
+            ..Default::default()
+        };
+        let models = selected_live_models(&profile);
+        let dir = std::env::temp_dir().join(format!("jarvis-live1-{}", crate::settings::rand_hex(6)));
+        let pool = GeminiPool::load(dir.join("quota.json"));
+        let keys = ["test-key".to_string()];
+        let first = |at| pool.candidates(&keys, &keys[0], &models, at)[0].model.clone();
+        let now = now_unix();
+        assert_eq!(first(now), "gemini-live-1");
+        let failure = classify("gemini", Stage::Connect, "429 Too Many Requests [retry=45s, quota=PerMinute]", None, false);
+        let limit = pool.record_failure(&keys[0], 0, "gemini-live-1", &failure, now, &TimeZone::UTC).unwrap();
+        assert_eq!(first(now + 1), "gemini-4-live");
+        assert_eq!(first(limit.until + 1), "gemini-live-1");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn websocket_403_is_timed_and_does_not_replace_revocation_or_model_limits() {
         let dir = std::env::temp_dir().join(format!("jarvis-gpool-403-{}", crate::settings::rand_hex(6)));
         let path = dir.join("quota.json");

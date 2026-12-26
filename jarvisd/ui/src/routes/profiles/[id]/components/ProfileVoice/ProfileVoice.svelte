@@ -3,7 +3,7 @@
   const groupKeys = { gemini: "gemini_voice_groups", chatgpt: "chatgpt_voice_groups", grok: "grok_voice_groups" };
   const manualPreview = Symbol();
   const fallbackPreview = Symbol();
-  // Голоса каталога Gemini 4 (с дефисом в ID) старые модели не знают.
+  // Голоса каталога Gemini Live 1 и 4 Live (с дефисом в ID) старые модели не знают.
   const isCatalogVoice = (id) => String(id || "").includes("-");
   const genders = { male: "мужской", female: "женский", neutral: "нейтральный" };
   const pitches = { low: "низкий", medium: "средний", high: "высокий" };
@@ -354,6 +354,11 @@
     }
   }
 
+  function catalogPreviewModel() {
+    const model = previewModels("gemini").live_model;
+    return model === "gemini-live-1" || model?.startsWith("gemini-4") ? model : "gemini-4-live";
+  }
+
   function openCatalog() {
     catalogDialog?.showModal();
     void loadCatalog();
@@ -573,10 +578,10 @@
           <div class="vgroup"><div class="gh">Мои голоса</div>{@render options(customItems)}</div>
         {/if}
         {#if gemini && likedItems.length}
-          <div class="vgroup"><div class="gh">Понравившиеся · Gemini 4 Live</div>{@render options(likedItems)}</div>
+          <div class="vgroup"><div class="gh">Понравившиеся · Gemini Live 1 и 4 Live</div>{@render options(likedItems)}</div>
         {/if}
         {#if gemini}
-          <div class="vgroup"><div class="gh">Каталог Gemini 4 Live</div>
+          <div class="vgroup"><div class="gh">Каталог Gemini Live 1 и 4 Live</div>
             {@render options(catalogPick ? [catalogPick] : [], true)}
           </div>
         {:else}
@@ -590,7 +595,7 @@
     </div>
     {#if ready && gemini}
       <div class="f">
-        <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
+        <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("На Gemini Live 1 и 4 Live используется основной голос. При переходе на Gemini 3.x или 2.5 Джарвис будет говорить этим запасным голосом. Русские голоса каталога на старых моделях не работают.")}</label>
         <span class="ctl">
           <select id="p-voice-fallback" value={draft.voiceFallback || ""} onchange={(event) => chooseFallback(event.currentTarget.value)}>
             <option value="">{isCatalogVoice(draft.voice) ? `Похожий на основной (${fallbackVoice})` : "Тот же, что основной"}</option>
@@ -713,10 +718,10 @@
   onclose={() => catalogRequest?.abort()}>
   <div class={styles.catalog}>
     <div class={styles.head}>
-      <h2 id="gemini-catalog-title">Голоса Gemini 4</h2>
+      <h2 id="gemini-catalog-title">Голоса Gemini Live 1 и 4 Live</h2>
       <button class="ib" type="button" onclick={() => catalogDialog.close()} aria-label="Закрыть" title="Закрыть">{@html icon("x")}</button>
     </div>
-    <p class="note">Здесь собраны встроенные голоса и каталог Gemini. Каждое прослушивание в каталоге отправляет новый запрос в Gemini 4 Live.</p>
+    <p class="note">Здесь собраны встроенные голоса и каталог Gemini. Каждое прослушивание отправляет новый запрос в выбранную Gemini Live 1 или 4 Live. Для старых моделей образец генерируется на 4 Live.</p>
     {#if catalog}
     <div class={styles.search}>
       <input type="text" placeholder="Опишите голос: жизнерадостный мужской…" bind:value={catalogQuery}
@@ -758,7 +763,7 @@
               title={previewVoice === item.id ? "Готовлю образец на колонке…" : "Послушать на колонке"}
               aria-label={"Послушать голос " + item.name} aria-busy={previewVoice === item.id}
               disabled={previewVoice === item.id}
-              onclick={() => preview(item.id, item.id, item.name, { live_model: "gemini-4-live", no_cache: true })}>
+              onclick={() => preview(item.id, item.id, item.name, { live_model: catalogPreviewModel(), no_cache: true })}>
               {#if previewVoice === item.id && previewPhase === "playing"}
                 <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
               {:else if previewVoice === item.id}

@@ -268,7 +268,7 @@ impl Request {
         } else {
             self.voice
         };
-        // Русские голоса есть только у Gemini 4 — пробу ими делаем на ней, чтобы был слышен сам голос.
+        // Для старых моделей без расширенного каталога прослушиваем такой голос через Gemini 4.
         let live_model = if engine == "gemini"
             && crate::gemini::is_catalog_voice(&voice)
             && !crate::gemini::has_voice_catalog(&self.live_model)

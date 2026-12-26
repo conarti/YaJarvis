@@ -131,10 +131,10 @@ pub(crate) fn declarations(tools: &[Value]) -> Vec<Value> {
 /// Модели с большим каталогом голосов (в том числе русскими «ru-ru-…»). Старые живые модели
 /// знают только 30 классических голосов, а незнакомое имя молча меняют на свой голос по умолчанию.
 pub(crate) fn has_voice_catalog(model: &str) -> bool {
-    model.starts_with("gemini-4")
+    model == "gemini-live-1" || model.starts_with("gemini-4")
 }
 
-/// Голос из каталога Gemini 4 (у классических в имени нет дефиса).
+/// Голос из расширенного каталога (у классических в имени нет дефиса).
 pub(crate) fn is_catalog_voice(voice: &str) -> bool {
     voice.contains('-')
 }
@@ -185,7 +185,7 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
     };
     if let Some(code) = language_code {
         setup["inputAudioTranscription"]["languageCodes"] = json!([code]);
-        // Gemini 4 без кода языка настраивает голос на американский английский и даёт акцент.
+        // У моделей с расширенным каталогом без кода языка может появиться английский акцент.
         if has_voice_catalog(model) {
             setup["generationConfig"]["speechConfig"]["languageCode"] = json!(code);
         }
@@ -281,8 +281,8 @@ mod tests {
             "required": ["aliases"]
         });
         let setup = live_setup(
-            "model",
-            "voice",
+            "gemini-live-1",
+            "Charon",
             "",
             "instructions",
             "ru",
@@ -293,6 +293,8 @@ mod tests {
             true,
             false,
         );
+        assert_eq!(setup["setup"]["model"], "models/gemini-live-1");
+        assert_eq!(setup["setup"]["generationConfig"]["speechConfig"]["languageCode"], "ru-RU");
         let functions = setup["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
             .unwrap();
@@ -319,11 +321,14 @@ mod tests {
     }
 
     #[test]
-    fn russian_catalog_voices_only_on_gemini_4() {
-        let v4 = live_setup("gemini-4-live", "ru-ru-concierge-1", "Kore", "i", "ru", &[], false, false);
-        let speech = &v4["setup"]["generationConfig"]["speechConfig"];
-        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "ru-ru-concierge-1");
-        assert_eq!(speech["languageCode"], "ru-RU");
+    fn russian_catalog_voices_on_live_1_and_gemini_4() {
+        for model in ["gemini-live-1", "gemini-4-live"] {
+            let config = live_setup(model, "ru-ru-concierge-1", "Kore", "i", "ru", &[], false, false);
+            let speech = &config["setup"]["generationConfig"]["speechConfig"];
+            assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "ru-ru-concierge-1");
+            assert_eq!(speech["languageCode"], "ru-RU");
+            assert_eq!(voice_for_model(model, "Charon", "Puck"), "Charon");
+        }
         let old = live_setup("gemini-3.8-live", "ru-ru-concierge-1", "", "i", "ru", &[], false, false);
         let speech = &old["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Charon");
@@ -332,6 +337,5 @@ mod tests {
         assert_eq!(voice_for_model("gemini-3.8-live", "Kore", ""), "Kore");
         assert_eq!(voice_for_model("gemini-3.8-live", "ru-ru-podcaster-1", "Puck"), "Puck");
         assert_eq!(voice_for_model("gemini-3.8-live", "Kore", "Puck"), "Puck");
-        assert_eq!(voice_for_model("gemini-4-live", "Kore", "Puck"), "Kore");
     }
 }
