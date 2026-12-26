@@ -260,6 +260,14 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
             provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), Duration::from_secs(60)).await?
         };
         let (answer,calls)=decode(id,&response)?;
+        if id == "gemini" && p.web_search {
+            let candidate = &response["candidates"][0];
+            let grounding = &candidate["groundingMetadata"];
+            let queries = grounding["webSearchQueries"].as_array().map_or(0, Vec::len);
+            let sources = grounding["groundingChunks"].as_array().map_or(0, Vec::len);
+            let neon = response["modelVersion"].as_str().is_some_and(|s| s.starts_with("gemini-4-neon"));
+            log::info!("Gemini Search: neon={neon} queries={queries} sources={sources} functions={}", calls.len());
+        }
         if response["candidates"][0].get("groundingMetadata").is_some()
             || response["output"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"))
         {
