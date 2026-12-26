@@ -4566,14 +4566,15 @@ impl Engine {
             if !speaking {
                 self.leds.keep_alive();
             }
+            let (delegations, work_finished_at) = x.dialog().work_status();
             if session_stuck_silent(
                 by_word,
                 answered,
                 speaking,
-                x.dialog().delegations(),
+                delegations,
                 x.dialog().user_turns(),
-                ready_at.elapsed(),
-                last_voice.map(|t| t.elapsed()),
+                ready_at.max(work_finished_at.unwrap_or(ready_at)).elapsed(),
+                last_voice.max(work_finished_at).map(|t| t.elapsed()),
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 self.player.stop(true);
@@ -7326,6 +7327,28 @@ mod tests {
         assert!(!super::session_stuck_silent(true, true, true, 0, 2, s(60), Some(s(50))));
         assert!(!super::session_stuck_silent(true, true, false, 0, 2, s(60), Some(s(44))));
         assert!(super::session_stuck_silent(true, true, false, 0, 2, s(60), Some(s(45))));
+    }
+
+    #[test]
+    fn slow_tool_result_starts_a_new_silence_window_without_faking_voice() {
+        use super::{Arc, Duration, Instant, Journal};
+        use crate::session::Dialog;
+        let dialog = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        let now = Instant::now();
+        let ready = now - Duration::from_secs(120);
+        let last_voice = Some(now - Duration::from_secs(60));
+        dialog.working(1);
+        dialog.working(-1);
+        let (tasks, finished) = dialog.work_status();
+        let last_activity = last_voice.max(finished).unwrap();
+        assert!(!super::session_stuck_silent(
+            true, true, false, tasks, 2, now.saturating_duration_since(ready.max(finished.unwrap())),
+            Some(now.saturating_duration_since(last_activity)),
+        ));
+        assert!(super::session_stuck_silent(
+            true, true, false, tasks, 2, Duration::from_secs(45), Some(Duration::from_secs(45)),
+        ));
+        assert_eq!(last_voice, Some(now - Duration::from_secs(60)));
     }
 
     #[test]

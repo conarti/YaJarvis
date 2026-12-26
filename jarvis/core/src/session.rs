@@ -58,6 +58,7 @@ struct DState {
     last_input: Option<Instant>,
     last_speech: Option<Instant>,
     delegations: i32,
+    last_work_finished_at: Option<Instant>,
     turn: i64,
     turn_user: String,
     turn_bot: String,
@@ -468,8 +469,13 @@ impl Dialog {
     /// Движок начал (+1) или закончил (−1) дело, во время которого молчание нормально.
     pub fn working(&self, delta: i32) {
         let mut st = self.st.lock().unwrap();
+        let was_working = st.delegations > 0;
         st.delegations = (st.delegations + delta).max(0);
-        st.last_activity = Some(Instant::now());
+        let now = Instant::now();
+        st.last_activity = Some(now);
+        if was_working && st.delegations == 0 {
+            st.last_work_finished_at = Some(now);
+        }
         if delta > 0 {
             st.turn_complete = false;
             st.awaiting_tool_reply = true;
@@ -483,11 +489,17 @@ impl Dialog {
         self.st.lock().unwrap().delegations
     }
 
+    /// Read together so completion cannot expose zero tasks with an old silence deadline.
+    pub fn work_status(&self) -> (i32, Option<Instant>) {
+        let st = self.st.lock().unwrap();
+        (st.delegations, st.last_work_finished_at)
+    }
+
     pub fn awaiting_tool_reply(&self) -> bool {
         let st = self.st.lock().unwrap();
         st.delegations > 0
             || (st.awaiting_tool_reply
-                && st.tool_finished_at.is_none_or(|at| at.elapsed() < Duration::from_secs(4)))
+                && st.tool_finished_at.is_none_or(|at| at.elapsed().as_secs_f64() < REPLY_WAIT_S))
     }
 
     /// Текущая реплика человека: id, текст и сколько прошло с последнего кусочка расшифровки.
@@ -588,6 +600,11 @@ impl Dialog {
 
     fn idle_at(&self, mut idle_s: f64, now: Instant) -> bool {
         let st = self.st.lock().unwrap();
+        if st.awaiting_tool_reply && st.tool_finished_at.is_some_and(|at| {
+            now.saturating_duration_since(at).as_secs_f64() < REPLY_WAIT_S
+        }) {
+            return false;
+        }
         // Человек договорил, а модель ещё не начала отвечать: короткая «тишина» из
         // настроек (2 с) не должна закрывать разговор, пока Grok или Gemini думает.
         if st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && turn_answer(&st).is_empty() {
@@ -843,6 +860,50 @@ mod tests {
         assert!(d.claim_cloud_schedule("set_timer".into()));
         assert!(!d.claim_cloud_schedule("set_timer".into()));
         assert!(!d.claim_local_schedule());
+    }
+
+    #[test]
+    fn work_completion_survives_turn_events_and_only_tracks_the_last_task() {
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("проверь через агента");
+        d.working(1);
+        d.working(1);
+        assert_eq!(d.work_status(), (2, None));
+        d.working(-1);
+        assert_eq!(d.work_status(), (1, None));
+        d.working(-1);
+        let (tasks, finished) = d.work_status();
+        assert_eq!(tasks, 0);
+        assert!(finished.is_some());
+
+        d.provider_turn_complete();
+        assert_eq!(d.work_status(), (0, finished));
+        d.heard_voice();
+        d.on_user("ещё вопрос");
+        assert_eq!(d.work_status(), (0, finished));
+        d.working(-1);
+        assert_eq!(d.work_status(), (0, finished));
+    }
+
+    #[test]
+    fn short_idle_waits_for_voice_after_a_slow_tool_result() {
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("проверь через агента");
+        d.on_bot("Обращаюсь к агенту.");
+        d.working(1);
+        d.working(-1);
+        let finished = d.work_status().1.unwrap();
+        assert!(!d.idle_at(2.0, finished + Duration::from_secs(3)));
+        assert!(!d.idle_at(2.0, finished + Duration::from_secs(7)));
+        assert!(d.idle_at(2.0, finished + Duration::from_secs(9)));
+
+        // The returned result has its own reply grace, even after the initial spoken preamble.
+        let mut st = d.st.lock().unwrap();
+        st.tool_finished_at = Some(Instant::now() - Duration::from_secs(5));
+        drop(st);
+        assert!(d.awaiting_tool_reply());
+        d.heard_voice();
+        assert!(!d.awaiting_tool_reply());
     }
 
     #[test]
