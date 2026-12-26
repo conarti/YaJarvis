@@ -580,6 +580,7 @@ impl Voice {
                 &settings.language,
                 &defs,
                 search,
+                p.gemini_low_sensitivity,
             );
             let mut socket = socket;
             if let Err(err) = send(&mut socket, start).await {

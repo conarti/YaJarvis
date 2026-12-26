@@ -292,6 +292,11 @@ pub struct Profile {
     pub chatgpt_dot_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gemini_agent_id: String,
+    /// Пусто — модель сама выбирает уровень рассуждений. Независимо от effort OpenAI.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gemini_effort: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub gemini_low_sensitivity: bool,
     pub live_model: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub gemini_models: Vec<String>,

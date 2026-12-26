@@ -211,14 +211,14 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                     if overloaded.contains(&cand.model) {
                         continue;
                     }
-                    let mut sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), GEMINI_TEXT_TIMEOUT).await;
+                    let mut sent = crate::gemini::request(&provider, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), &p.gemini_effort, GEMINI_TEXT_TIMEOUT).await;
                     // квоту съел поиск Google: повторяем тот же запрос без поиска, инструменты остаются
                     if let Err(err) = &sent
                         && crate::gemini::is_quota_error(err)
                         && crate::gemini::strip_search(&mut body)
                     {
                         crate::gemini::block_search(&cand.model);
-                        sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), GEMINI_TEXT_TIMEOUT).await;
+                        sent = crate::gemini::request(&provider, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), &p.gemini_effort, GEMINI_TEXT_TIMEOUT).await;
                     }
                     match sent {
                         Ok(val) => {
@@ -254,7 +254,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                     None => return Err("Все ключи Gemini в лимите".into()),
                 }
             } else {
-                gemini_text_without_pool(&provider, key, &gemini_models, &body).await?
+                gemini_text_without_pool(&provider, key, &gemini_models, &body, &p.gemini_effort).await?
             }
         } else {
             provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), Duration::from_secs(60)).await?
@@ -329,10 +329,10 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
 }
 
 /// Без пула ключей: один ключ, модели по порядку, на перегрузке переходим к следующей.
-async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value) -> Result<Value, String> {
+async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value, effort: &str) -> Result<Value, String> {
     let mut last = String::from("Нет текстовой модели Gemini");
     for model in models {
-        match provider.request("gemini", json!({"op":"text","key":key,"model":model,"body":body}), GEMINI_TEXT_TIMEOUT).await {
+        match crate::gemini::request(provider, json!({"op":"text","key":key,"model":model,"body":body}), effort, GEMINI_TEXT_TIMEOUT).await {
             Ok(value) => return Ok(value),
             Err(err) if gemini_overloaded(&err) => {
                 log::warn!("Gemini (текст): {model} не ответила ({}). Пробую следующую модель.", err.chars().take(120).collect::<String>());

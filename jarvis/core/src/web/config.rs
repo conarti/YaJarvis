@@ -488,6 +488,9 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     } else {
         p.gemini_agent_id.clear();
     }
+    if !p.gemini_effort.is_empty() && !crate::gemini::valid_effort(&p.gemini_effort) {
+        return bad("Некорректный уровень рассуждений Gemini");
+    }
     let result = app.store.update(|s| save_profile_in_store(s, &app.data_dir, &mut p));
     match result {
         Ok(()) => {

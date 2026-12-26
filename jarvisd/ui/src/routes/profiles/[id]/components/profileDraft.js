@@ -14,6 +14,8 @@ export function createProfile(base, state) {
   });
   profile.chatgpt_dot = Boolean(profile.chatgpt_dot_id);
   profile.gemini_agent = Boolean(profile.gemini_agent_id);
+  profile.gemini_effort ||= "";
+  profile.gemini_low_sensitivity = Boolean(profile.gemini_low_sensitivity);
   profile.wake_words = profileWakeWords(profile);
   delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;

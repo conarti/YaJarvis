@@ -7,6 +7,7 @@
   import { brainOptions, modelKind } from "./options.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
+  const geminiEfforts = [["", "По умолчанию модели"], ["minimal", "Minimal — минимум"], ["low", "Low — немного"], ["medium", "Medium — средне"], ["high", "High — глубоко"], ["xhigh", "XHigh — максимально глубоко"]];
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
   const defaultAgentPresets = [
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
@@ -27,6 +28,7 @@
   let dotEnabled = $derived(profile.engine === "chatgpt" && profile.chatgpt_dot);
   let usesGemini = $derived(profile.engine === "gemini" || (classic && profile.llm_engine === "gemini"));
   let agentEnabled = $derived(usesGemini && Boolean(profile.gemini_agent));
+  let geminiThinking = $derived(usesGemini && (agentEnabled ? (profile.gemini_agent_id || "").trim().startsWith("gemini-") : classic));
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
@@ -252,6 +254,22 @@
             {/each}
           </datalist>
           <small class="meta">Выберите пресет или вставьте ID своего агента Gemini без пробелов и ссылок.</small>
+        </div>
+      {/if}
+      {#if geminiThinking}
+        <div class="f">
+          <label for="p-gemini-effort">Сколько думать Gemini</label>
+          <SettingSelect label="Сколько думать Gemini" id="p-gemini-effort" options={geminiEfforts}
+            value={profile.gemini_effort || ""} onchange={(gemini_effort) => onedit({ gemini_effort })} />
+          <small class="meta">Для текстовых ответов и Gemini Agent. Доступные уровни зависят от модели. Более глубокие рассуждения могут увеличить время ответа и расход токенов.</small>
+        </div>
+      {/if}
+      {#if profile.engine === "gemini"}
+        <div class="f">
+          <label for="p-gemini-low-sensitivity">Снижать чувствительность к шуму</label>
+          <SettingSelect label="Снижать чувствительность к шуму" id="p-gemini-low-sensitivity"
+            value={!!profile.gemini_low_sensitivity} onchange={(gemini_low_sensitivity) => onedit({ gemini_low_sensitivity })} />
+          <small class="meta">Gemini Live реже принимает фоновые звуки за начало речи. Короткие тихие слова могут пропускаться.</small>
         </div>
       {/if}
     {/if}

@@ -29,7 +29,8 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
 ];
 
 const INTERACTION_REQ_TIMEOUT: Duration = Duration::from_secs(60);
-const SYNC_INTERACTION_REQ_TIMEOUT: Duration = Duration::from_secs(25);
+// Резервной модели остаётся время в общем лимите инструмента (95 секунд).
+const FALLBACK_REQ_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const POLL_DEADLINE: Duration = Duration::from_secs(90);
 
@@ -238,19 +239,15 @@ async fn run_interaction_once(
     provider: &crate::plugins::Runtime,
     key: &str,
     body: &Value,
-    req_timeout: Duration,
+    effort: &str,
 ) -> Result<Value, String> {
-    let mut val = provider
-        .request(
-            "gemini",
-            json!({
-                "op": "interactions.create",
-                "key": key,
-                "body": body,
-            }),
-            req_timeout,
-        )
-        .await?;
+    let mut val = crate::gemini::request(
+        provider,
+        json!({"op":"interactions.create", "key":key, "body":body}),
+        effort,
+        INTERACTION_REQ_TIMEOUT,
+    )
+    .await?;
 
     let started = Instant::now();
     loop {
@@ -359,19 +356,13 @@ async fn ask_via_generate_content(
         let mut stripped_search = false;
         loop {
             let body = make_body(try_search);
-            match provider
-                .request(
-                    "gemini",
-                    json!({
-                        "op": "text",
-                        "key": key,
-                        "model": cand_model,
-                        "body": body,
-                    }),
-                    SYNC_INTERACTION_REQ_TIMEOUT,
-                )
-                .await
-            {
+            let timeout = if cand_model == model { INTERACTION_REQ_TIMEOUT } else { FALLBACK_REQ_TIMEOUT };
+            match crate::gemini::request(
+                provider,
+                json!({"op":"text", "key":key, "model":cand_model, "body":body}),
+                &p.gemini_effort,
+                timeout,
+            ).await {
                 Ok(val) => {
                     if stripped_search {
                         crate::gemini::block_search(cand_model);
@@ -467,12 +458,6 @@ pub async fn ask(
     let mut use_prev = prev_id.clone();
     let mut web_search = p.web_search && !crate::gemini::search_blocked(agent_id);
     let is_gemini_model = agent_id.starts_with("gemini-");
-    let req_timeout = if is_gemini_model {
-        SYNC_INTERACTION_REQ_TIMEOUT
-    } else {
-        INTERACTION_REQ_TIMEOUT
-    };
-
     for attempt in 0..3 {
         let mut body = build_body(agent_id, instructions, text, use_prev.as_deref(), web_search);
         let mut overloaded = false;
@@ -505,13 +490,13 @@ pub async fn ask(
             let mut unsupported_err = None;
             let mut quota_exhausted = false;
             for (i, cand) in cands.iter().enumerate() {
-                let first_res = run_interaction_once(&provider, &cand.key, &body, req_timeout).await;
+                let first_res = run_interaction_once(&provider, &cand.key, &body, &p.gemini_effort).await;
                 let res = match first_res {
                     Ok(val) => Ok(val),
                     Err(err) if web_search && should_strip_search(&err) => {
                         web_search = false;
                         body = build_body(agent_id, instructions, text, use_prev.as_deref(), false);
-                        match run_interaction_once(&provider, &cand.key, &body, req_timeout).await {
+                        match run_interaction_once(&provider, &cand.key, &body, &p.gemini_effort).await {
                             Ok(val) => {
                                 crate::gemini::block_search(agent_id);
                                 Ok(val)
@@ -638,13 +623,13 @@ pub async fn ask(
             let mut last_err = String::from("Нет ключей Gemini");
             let mut ok = None;
             for key in &all_keys {
-                let first_res = run_interaction_once(&provider, key, &body, req_timeout).await;
+                let first_res = run_interaction_once(&provider, key, &body, &p.gemini_effort).await;
                 let res = match first_res {
                     Ok(val) => Ok(val),
                     Err(err) if web_search && should_strip_search(&err) => {
                         web_search = false;
                         body = build_body(agent_id, instructions, text, use_prev.as_deref(), false);
-                        match run_interaction_once(&provider, key, &body, req_timeout).await {
+                        match run_interaction_once(&provider, key, &body, &p.gemini_effort).await {
                             Ok(val) => {
                                 crate::gemini::block_search(agent_id);
                                 Ok(val)

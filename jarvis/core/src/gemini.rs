@@ -26,6 +26,51 @@ pub(crate) fn is_quota_error(msg: &str) -> bool {
     m.contains("exceeded your current quota") || m.contains("resource_exhausted") || m.contains("check your plan")
 }
 
+pub(crate) fn valid_effort(level: &str) -> bool {
+    matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh")
+}
+
+fn apply_effort(body: &mut Value, level: &str, interaction: bool) {
+    if interaction {
+        body["generation_config"]["thinking_level"] = level.into();
+    } else {
+        body["generationConfig"]["thinkingConfig"]["thinkingLevel"] = level.to_ascii_uppercase().into();
+    }
+}
+
+fn rejected_effort(err: &str) -> bool {
+    let msg = err.to_ascii_lowercase();
+    (msg.contains("400") || msg.contains("invalid_argument"))
+        && msg.contains("thinking")
+}
+
+/// Имена полей у Interactions и generateContent отличаются. Отдельным агентам
+/// (например, Deep Research) параметры генерации текстовых моделей не передаём.
+pub(crate) async fn request(
+    provider: &crate::plugins::Runtime,
+    params: Value,
+    level: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let interaction = params["op"] == "interactions.create";
+    if valid_effort(level) && (!interaction || params["body"]["model"].is_string()) {
+        // Отправляем выбранный уровень без таблицы моделей. Если Google его отклонил,
+        // повторяем исходный запрос один раз, сохраняя поиск, историю и инструменты.
+        let mut custom = params.clone();
+        apply_effort(&mut custom["body"], level, interaction);
+        let start = Instant::now();
+        match provider.request("gemini", custom, timeout).await {
+            Err(err) if rejected_effort(&err) => {
+                log::info!("Gemini: уровень {level} недоступен, повторяю с настройками модели");
+            }
+            result => return result,
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        return provider.request("gemini", params, remaining).await;
+    }
+    provider.request("gemini", params, timeout).await
+}
+
 pub(crate) fn text_body(contents: &[Value], instructions: &str, defs: &[Value], web_search: bool) -> Value {
     let mut body = json!({"contents": contents, "systemInstruction": {"parts": [{"text": instructions}]}});
     let functions = declarations(defs);
@@ -111,7 +156,7 @@ pub(crate) fn voice_for_model<'a>(model: &str, voice: &'a str, fallback: &'a str
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instructions: &str, language: &str, tools: &[Value], web_search: bool) -> Value {
+pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instructions: &str, language: &str, tools: &[Value], web_search: bool, low_sensitivity: bool) -> Value {
     let voice = voice_for_model(model, voice, fallback_voice);
     let mut setup = json!({
         "model": format!("models/{model}"),
@@ -123,7 +168,7 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
         "realtimeInputConfig": {
             "automaticActivityDetection": {
                 // Короткие ответы («да», «нет», «стоп») иначе не засчитываются как речь.
-                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "startOfSpeechSensitivity": if low_sensitivity { "START_SENSITIVITY_LOW" } else { "START_SENSITIVITY_HIGH" },
                 "prefixPaddingMs": 20,
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                 "silenceDurationMs": 750
@@ -162,6 +207,36 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_level_uses_each_apis_format_and_preserves_existing_options() {
+        for level in ["minimal", "low", "medium", "high", "xhigh"] {
+            assert!(valid_effort(level));
+            let mut agent = json!({"model":"gemini-test", "tools":[{"type":"google_search"}]});
+            apply_effort(&mut agent, level, true);
+            assert_eq!(agent["generation_config"]["thinking_level"], level);
+            assert_eq!(agent["tools"][0]["type"], "google_search");
+            let mut text = json!({"generationConfig":{"temperature":1}});
+            apply_effort(&mut text, level, false);
+            assert_eq!(text["generationConfig"]["thinkingConfig"]["thinkingLevel"], level.to_ascii_uppercase());
+            assert_eq!(text["generationConfig"]["temperature"], 1);
+        }
+        assert!(!valid_effort(""));
+        assert!(!valid_effort("max"));
+        assert!(rejected_effort("400 INVALID_ARGUMENT: thinkingLevel is not supported"));
+        assert!(!rejected_effort("400 invalid function declaration"));
+        assert!(!rejected_effort("429 thinking quota"));
+    }
+
+    #[test]
+    fn low_sensitivity_only_changes_speech_start_for_live() {
+        let config = |low| live_setup("model", "voice", "", "i", "ru", &[], false, low);
+        let mut normal = config(false);
+        let vad = &mut normal["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(vad["startOfSpeechSensitivity"], "START_SENSITIVITY_HIGH");
+        vad["startOfSpeechSensitivity"] = "START_SENSITIVITY_LOW".into();
+        assert_eq!(normal, config(true));
+    }
 
     #[test]
     fn text_combines_search_and_functions_and_can_retry_without_search() {
@@ -216,6 +291,7 @@ mod tests {
                 json!({"type": "web_search"}),
             ],
             true,
+            false,
         );
         let functions = setup["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
@@ -232,23 +308,23 @@ mod tests {
         assert_eq!(setup["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
         assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 750);
         assert!(
-            live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]
+            live_setup("model", "voice", "", "instructions", "", &[], false, false)["setup"]
                 .get("tools")
                 .is_none()
         );
         assert_eq!(
-            live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]["inputAudioTranscription"],
+            live_setup("model", "voice", "", "instructions", "", &[], false, false)["setup"]["inputAudioTranscription"],
             json!({}),
         );
     }
 
     #[test]
     fn russian_catalog_voices_only_on_gemini_4() {
-        let v4 = live_setup("gemini-4-live", "ru-ru-concierge-1", "Kore", "i", "ru", &[], false);
+        let v4 = live_setup("gemini-4-live", "ru-ru-concierge-1", "Kore", "i", "ru", &[], false, false);
         let speech = &v4["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "ru-ru-concierge-1");
         assert_eq!(speech["languageCode"], "ru-RU");
-        let old = live_setup("gemini-3.8-live", "ru-ru-concierge-1", "", "i", "ru", &[], false);
+        let old = live_setup("gemini-3.8-live", "ru-ru-concierge-1", "", "i", "ru", &[], false, false);
         let speech = &old["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Charon");
         assert!(speech.get("languageCode").is_none());
