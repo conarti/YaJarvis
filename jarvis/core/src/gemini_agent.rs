@@ -28,7 +28,7 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const INTERACTION_REQ_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const INTERACTION_REQ_TIMEOUT: Duration = Duration::from_secs(60);
 // Резервной модели остаётся время в общем лимите инструмента (95 секунд).
 const FALLBACK_REQ_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);

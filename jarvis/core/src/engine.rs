@@ -3343,7 +3343,7 @@ impl Engine {
                         engine: provider.into(), backend_model: crate::llm::memory_model(&s, provider).into(),
                         effort: "low".into(), web_search: false, ..Default::default()
                     };
-                    match crate::llm::ask_with_pool(&host, &s, &profile, &instructions, &text, &tools, vec![], Some(&gemini_pool)).await {
+                    match crate::llm::ask_with_pool(&host, &s, &profile, &instructions, &text, &tools, vec![], Some(&gemini_pool), crate::llm::GEMINI_TEXT_TIMEOUT).await {
                         Ok(summary) => return Ok(summary),
                         Err(why) => error = why,
                     }

@@ -2,6 +2,27 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::json;
 
+// A model selected in the agent field can use the regular Gemini tool loop.
+// Only adapt the per-turn copy. Live and named Interactions agents stay unchanged.
+fn use_chat_model(profile: &mut Profile, defs: &mut Vec<serde_json::Value>) -> bool {
+    let model = profile.gemini_agent_id.trim();
+    let gemini = match profile.effective_llm_engine() {
+        "" => profile.engine == "gemini",
+        engine => engine == "gemini",
+    };
+    if !gemini || !model.starts_with("gemini-") || !crate::gemini_agent::valid_agent_id(model)
+        || crate::gemini_pool::is_live_model(model)
+    {
+        return false;
+    }
+    profile.llm_model = model.to_owned();
+    profile.llm_engine = "gemini".into();
+    profile.gemini_agent_id.clear();
+    // Never delegate back to this same model. Keep prepare_except's exclusions.
+    defs.retain(|d| d["name"] != "ask_gemini_agent");
+    true
+}
+
 impl Engine {
     pub async fn text_turn(self: Arc<Self>, text: String, speak: bool) {
         let _ = self.text_turn_reply(text, speak, None).await;
@@ -64,6 +85,33 @@ impl Engine {
         });
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
+        let ask_model = async {
+            let (context, mut defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
+            let mut profile = p.clone();
+            let timeout = if use_chat_model(&mut profile, &mut defs) {
+                crate::gemini_agent::INTERACTION_REQ_TIMEOUT
+            } else {
+                crate::llm::GEMINI_TEXT_TIMEOUT
+            };
+            let instructions = format!(
+                "{}{}{}\n{context}",
+                self.instructions(&s, &profile),
+                rules::TEXT_RULES,
+                rules::BACKEND_RULES
+            );
+            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
+                &self.host,
+                &s,
+                &profile,
+                &instructions,
+                text,
+                &self.tools,
+                defs,
+                Some(&self.gemini_pool),
+                timeout,
+            ))
+            .await
+        };
         let work = async {
             if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
                 return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
@@ -116,24 +164,7 @@ impl Engine {
                     if p.is_classic() && p.effective_llm_engine() == "local" {
                         return Ok("Локальный режим: команда не распознана.".into());
                     }
-                    let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
-                    let instructions = format!(
-                        "{}{}{}\n{context}",
-                        self.instructions(&s, &p),
-                        rules::TEXT_RULES,
-                        rules::BACKEND_RULES
-                    );
-                    return crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
-                        &self.host,
-                        &s,
-                        &p,
-                        &instructions,
-                        text,
-                        &self.tools,
-                        defs,
-                        Some(&self.gemini_pool),
-                    ))
-                    .await;
+                    return ask_model.await;
                 }
                 crate::plugins::CommandOutcome::None => {}
             }
@@ -200,24 +231,7 @@ impl Engine {
             if p.is_classic() && p.effective_llm_engine() == "local" {
                 return Ok("Локальный режим: команда не распознана.".into());
             }
-            let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
-            let instructions = format!(
-                "{}{}{}\n{context}",
-                self.instructions(&s, &p),
-                rules::TEXT_RULES,
-                rules::BACKEND_RULES
-            );
-            crate::tools::ASKED.scope(text.to_string(), crate::llm::ask_with_pool(
-                &self.host,
-                &s,
-                &p,
-                &instructions,
-                text,
-                &self.tools,
-                defs,
-                Some(&self.gemini_pool),
-            ))
-            .await
+            ask_model.await
         };
         let result = tokio::select! {
             value = tokio::time::timeout(Duration::from_secs(90), work) => {
@@ -629,4 +643,60 @@ async fn stt_gemini(
         }
     }
     Err(last_err.unwrap_or_else(|| "Все ключи Gemini в лимите".into()))
+}
+
+#[cfg(test)]
+mod chat_tool_tests {
+    use super::*;
+    use crate::settings::Profile;
+
+    fn gemini_profile(agent: &str) -> Profile {
+        Profile {
+            engine: "gemini".into(), mode: "live".into(), live_model: "gemini-live-1".into(),
+            gemini_agent_id: agent.into(), gemini_effort: "high".into(), web_search: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chat_preserves_model_effort_search_and_caller_filter() {
+        for agent in ["gemini-4-neon", "gemini-3.8-flash"] {
+            let original = gemini_profile(agent);
+            let mut profile = original.clone();
+            let mut defs = vec![
+                json!({"type":"function","name":"ask_gemini_agent"}),
+                json!({"type":"function","name":"get_route","description":"Route","parameters":{"type":"object"}}),
+            ];
+            assert!(use_chat_model(&mut profile, &mut defs));
+            assert_eq!(profile.effective_llm_model(), agent);
+            assert_eq!(profile.effective_llm_engine(), "gemini");
+            assert!(profile.gemini_agent_id.is_empty());
+            assert_eq!(profile.gemini_effort, "high");
+            assert_eq!(original.gemini_agent_id, agent);
+            assert_eq!(original.live_model, "gemini-live-1");
+            assert_eq!(defs.len(), 1);
+            let body = crate::gemini::text_body(&[], "", &defs, profile.web_search);
+            assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "get_route");
+            assert_eq!(body["toolConfig"]["includeServerSideToolInvocations"], true);
+            assert!(!body.to_string().contains("telegram_send"));
+        }
+    }
+
+    #[test]
+    fn native_agents_live_ids_and_other_backends_are_unchanged() {
+        let mut other = gemini_profile("gemini-4-neon");
+        other.llm_engine = "openai".into();
+        let mut plugin = gemini_profile("gemini-4-neon");
+        plugin.llm_plugin = "custom-llm".into();
+        for mut profile in [
+            gemini_profile("deep-research-preview-04-2026"), gemini_profile(""),
+            gemini_profile("gemini-live-1"), gemini_profile("gemini-invalid/id"), other, plugin,
+        ] {
+            let before = json!(profile);
+            let mut defs = vec![json!({"type":"function","name":"ask_gemini_agent"})];
+            assert!(!use_chat_model(&mut profile, &mut defs));
+            assert_eq!(before, json!(profile));
+            assert_eq!(defs.len(),1);
+        }
+    }
 }
