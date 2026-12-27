@@ -117,11 +117,13 @@ impl Classic {
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
-        let min_vf = settings.limits.clamped().effective_min_voiced_frames();
+        let lim = settings.limits.clamped();
+        let min_vf = lim.effective_min_voiced_frames();
+        let click_rms = lim.effective_click_rms_min();
         let verify_bio_before_barge = settings.bio_enabled && settings.bio_filter && bio.as_ref().is_some_and(|b| b.available() && b.has_prints());
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,bio,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
-            let mut vad=Capture::boosted_with_frames(silence_s,initial_background,boost_db,min_vf);
+            let mut vad=Capture::boosted_with_limits(silence_s,initial_background,boost_db,min_vf,click_rms);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
             let mut tasks=tokio::task::JoinSet::new();
             let mut hearing=tokio::task::JoinSet::<(u64,Result<String,String>)>::new();
@@ -223,12 +225,7 @@ impl Classic {
             let trimmed = crate::bio::trim_for_bio(&pcm);
             if trimmed.len() >= 8000 {
                 let bio = bio.clone();
-                let base_thr = crate::bio::profile_threshold(&context.settings, &context.profile.id);
-                let eff_thr = if trimmed.len() < 19_200 {
-                    (base_thr - 0.06).max(0.62)
-                } else {
-                    (base_thr - 0.02).max(0.65)
-                };
+                let eff_thr = (context.settings.bio_filter_threshold.clamp(45.0, 95.0) / 100.0) as f32;
                 let check = tokio::task::spawn_blocking(move || {
                     bio.analyze(&trimmed).and_then(|a| bio.best_similarity(&a.emb))
                 })
@@ -264,7 +261,7 @@ impl Classic {
             "openai"|"elevenlabs"=>{
                 let key=if stt=="openai"{&context.settings.openai_key}else{&context.settings.elevenlabs_key};
                 let model=crate::settings::batch_stt_model(stt,&context.profile.stt_model);
-                match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64}),Duration::from_secs(45)).await {
+                match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64,"strip_fillers":context.settings.stt_strip_fillers,"strip_events":context.settings.stt_strip_events}),Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { log::warn!("классический STT ({stt}): {e}"); self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
@@ -284,7 +281,7 @@ impl Classic {
         };
         crate::lat::mark("STT готов");
         let raw_text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();
-        let text=strip_stt_noise_tags(raw_text);
+        let text=clean_stt_transcript(raw_text, context.settings.stt_strip_events, context.settings.stt_strip_fillers);
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
         Ok(text)
     }
@@ -678,6 +675,7 @@ pub(crate) struct Capture {
     emitted_start: bool,
     voiced_frames: usize,
     min_voiced_frames: usize,
+    click_rms_min: Option<f64>,
     silence_limit: usize,
     use_peak: bool,
     boost_db: i64,
@@ -695,13 +693,24 @@ impl Default for Capture {
 
 impl Capture {
     /// Звук уже усилен на `boost_db`: фон усиливаем так же, а порог второй раз не опускаем.
+    #[cfg(test)]
     fn boosted(silence_s: f64, background: f32, boost_db: i64) -> Self {
-        Self::boosted_with_frames(silence_s, background, boost_db, 5)
+        Self::boosted_with_limits(silence_s, background, boost_db, 5, Some(180.0))
     }
 
-    fn boosted_with_frames(silence_s: f64, background: f32, boost_db: i64, min_vf: usize) -> Self {
+    fn boosted_with_limits(
+        silence_s: f64,
+        background: f32,
+        boost_db: i64,
+        min_vf: usize,
+        click_rms_min: Option<f64>,
+    ) -> Self {
         let gain = 10f32.powf(boost_db.clamp(0, 24) as f32 / 20.0);
-        Self { min_voiced_frames: min_vf.clamp(1, 20), ..Self::new(silence_s, background * gain, 0) }
+        Self {
+            min_voiced_frames: min_vf.clamp(1, 20),
+            click_rms_min,
+            ..Self::new(silence_s, background * gain, 0)
+        }
     }
 
     fn new(silence_s: f64, initial_background: f32, boost_db: i64) -> Self {
@@ -714,6 +723,7 @@ impl Capture {
             emitted_start: false,
             voiced_frames: 0,
             min_voiced_frames: 5,
+            click_rms_min: Some(180.0),
             silence_limit,
             use_peak: true,
             boost_db,
@@ -767,8 +777,12 @@ impl Capture {
         let mut finished = Vec::new();
         let min_vf = if self.use_peak { self.min_voiced_frames } else { 2 };
         for chunk in pcm.chunks(320) {
+            let peak_hit = match self.click_rms_min {
+                Some(min_rms) => sustained_loud_chunk(chunk, min_rms),
+                None => crate::engine::loud(chunk),
+            };
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
-                || (self.use_peak && sustained_loud_chunk(chunk));
+                || (self.use_peak && peak_hit);
             let steady = self.steady_noise(chunk);
             let voiced = voiced && !steady;
             let echo = self.echo > 0;
@@ -827,35 +841,95 @@ impl Capture {
     }
 }
 /** Отличает устойчивую голосовую энергию от одиночных импульсов (кликов мыши, клавиш и шорохов). */
-fn sustained_loud_chunk(chunk: &[i16]) -> bool {
+fn sustained_loud_chunk(chunk: &[i16], min_rms: f64) -> bool {
     if chunk.is_empty() {
         return false;
     }
-    let strong = chunk.iter().filter(|v| v.unsigned_abs() > 600).count();
+    let thr = (min_rms * 3.3).clamp(200.0, 2000.0) as u16;
+    let strong = chunk.iter().filter(|v| v.unsigned_abs() > thr).count();
     if strong < (chunk.len() / 12).max(1) {
         return false;
     }
     let rms = (chunk.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / chunk.len() as f64).sqrt();
     let peak = crate::engine::peak(chunk);
-    rms >= 180.0 && peak <= 6.8 * rms
+    rms >= min_rms && peak <= 6.8 * rms
 }
 
-/** Убирает служебные пометки фоновых звуков типа (шум), [музыка] и одиночные знаки пунктуации из ответа STT. */
-fn strip_stt_noise_tags(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut depth_paren = 0usize;
-    let mut depth_brack = 0usize;
-    for ch in raw.chars() {
-        match ch {
-            '(' => depth_paren += 1,
-            ')' if depth_paren > 0 => depth_paren -= 1,
-            '[' => depth_brack += 1,
-            ']' if depth_brack > 0 => depth_brack -= 1,
-            _ if depth_paren == 0 && depth_brack == 0 => out.push(ch),
-            _ => {}
+/** Проверяет, является ли слово чистой голосовой заминкой («э», «эээ», «э-э-э», «эм», «ммм», «м-м-м», «а-а-а»). */
+fn is_hesitation_token(word: &str) -> bool {
+    let lower: String = word
+        .chars()
+        .filter(|c| c.is_alphabetic() || *c == '-')
+        .flat_map(char::to_lowercase)
+        .collect();
+    let trimmed = lower.trim_matches('-');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let letters: String = trimmed.chars().filter(|c| *c != '-').collect();
+    if letters.is_empty() {
+        return false;
+    }
+    if letters.chars().all(|c| c == 'э') {
+        return true;
+    }
+    if letters.starts_with('э') && letters.chars().skip(1).all(|c| c == 'м') && letters.chars().count() >= 2 {
+        return true;
+    }
+    if letters.chars().all(|c| c == 'м') && letters.chars().count() >= 2 {
+        return true;
+    }
+    if letters.chars().all(|c| c == 'а') && letters.chars().count() >= 3 {
+        return true;
+    }
+    false
+}
+
+/** Убирает служебные пометки фоновых звуков типа (шум), [музыка], голосовые заминки («эээ», «м-м-м») и лишнюю пунктуацию. */
+#[cfg(test)]
+pub(crate) fn strip_stt_noise_tags(raw: &str) -> String {
+    clean_stt_transcript(raw, true, true)
+}
+
+pub(crate) fn clean_stt_transcript(raw: &str, strip_events: bool, strip_fillers: bool) -> String {
+    let stage1 = if strip_events {
+        let mut out = String::with_capacity(raw.len());
+        let mut depth_paren = 0usize;
+        let mut depth_brack = 0usize;
+        for ch in raw.chars() {
+            match ch {
+                '(' => depth_paren += 1,
+                ')' if depth_paren > 0 => depth_paren -= 1,
+                '[' => depth_brack += 1,
+                ']' if depth_brack > 0 => depth_brack -= 1,
+                _ if depth_paren == 0 && depth_brack == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for tok in stage1.split_whitespace() {
+        if strip_fillers && is_hesitation_token(tok) {
+            if (tok.ends_with('.') || tok.ends_with('?') || tok.ends_with('!'))
+                && let Some(prev) = kept.last_mut()
+            {
+                let trimmed_prev = prev.trim_end_matches([',', ';', ':']).to_string();
+                let end_punct = tok.chars().last().unwrap();
+                *prev = format!("{trimmed_prev}{end_punct}");
+            }
+            continue;
+        }
+        kept.push(tok.to_string());
+    }
+    let mut cleaned = kept.join(" ");
+    if strip_fillers || strip_events {
+        while cleaned.starts_with([',', '.', ';', ':', ' ']) {
+            cleaned.remove(0);
         }
     }
-    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.chars().any(char::is_alphanumeric) {
         cleaned
     } else {
@@ -1232,6 +1306,19 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert_eq!(strip_stt_noise_tags("[музыка] ..."), "");
         assert_eq!(strip_stt_noise_tags("(вздох) включи свет (щелчок)"), "включи свет");
         assert_eq!(strip_stt_noise_tags("— ... ?"), "");
+        assert_eq!(strip_stt_noise_tags("Э-э-э... ммм..."), "");
+        assert_eq!(
+            strip_stt_noise_tags("М-м-м, думаю, по E2."),
+            "думаю, по E2."
+        );
+        assert_eq!(
+            strip_stt_noise_tags("давай ты сначала, э-э-э, посмотришь"),
+            "давай ты сначала, посмотришь"
+        );
+        assert_eq!(
+            strip_stt_noise_tags("А у обоих 5 м провода? Угу!"),
+            "А у обоих 5 м провода? Угу!"
+        );
     }
 
     #[test]

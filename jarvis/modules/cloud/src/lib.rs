@@ -255,8 +255,11 @@ impl Provider {
                     .text(field, model.to_string())
                     .part("file", reqwest::multipart::Part::bytes(data).file_name(file_name).mime_str(mime).unwrap());
                 if self.id == "elevenlabs" {
-                    /* Отключаем теги фоновых звуков типа (шум) и (вздох), чтобы они не считались репликой пользователя */
-                    form = form.text("tag_audio_events", "false");
+                    let strip_events = params["strip_events"].as_bool().unwrap_or(true);
+                    let strip_fillers = params["strip_fillers"].as_bool().unwrap_or(true);
+                    form = form
+                        .text("tag_audio_events", if strip_events { "false" } else { "true" })
+                        .text("no_verbatim", if strip_fillers { "true" } else { "false" });
                 }
                 if let Some(language) = params["language"].as_str().filter(|s| !s.is_empty()) {
                     form = form.text(

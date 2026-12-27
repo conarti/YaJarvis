@@ -165,6 +165,7 @@ fn separate_wake_words_leave_a_listening_dot() {
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
 const MAX_UNANSWERED_WAKE: Duration = Duration::from_secs(15);
 
+#[cfg(test)]
 fn session_stuck_silent(
     by_word: bool,
     answered: bool,
@@ -174,13 +175,35 @@ fn session_stuck_silent(
     since_ready: Duration,
     since_last_voice: Option<Duration>,
 ) -> bool {
+    session_stuck_silent_with(
+        by_word,
+        answered,
+        speaking,
+        delegations,
+        user_turns,
+        since_ready,
+        since_last_voice,
+        MAX_SILENT_SESSION,
+    )
+}
+
+fn session_stuck_silent_with(
+    by_word: bool,
+    answered: bool,
+    speaking: bool,
+    delegations: i32,
+    user_turns: usize,
+    since_ready: Duration,
+    since_last_voice: Option<Duration>,
+    max_silent: Duration,
+) -> bool {
     if speaking || delegations > 0 {
         return false;
     }
     if by_word && !answered && user_turns == 0 && since_ready >= MAX_UNANSWERED_WAKE {
         return true;
     }
-    since_last_voice.unwrap_or(since_ready) >= MAX_SILENT_SESSION
+    since_last_voice.unwrap_or(since_ready) >= max_silent
 }
 
 /// Перебивать ответ словом активации только когда колонка реально говорит, после окна сходимости VQE AEC
@@ -2047,7 +2070,13 @@ impl Engine {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
                             } else if answer_sounding && barge_enabled {
-                                let just_triggered = double_talk.observe(&clean, e.human_speaking(), proc_stats);
+                                let just_triggered = double_talk.observe_with_limits(
+                                    &clean,
+                                    e.human_speaking(),
+                                    proc_stats,
+                                    e.store.barge_in_rms(),
+                                    e.store.barge_hold_ms(),
+                                );
                                 if just_triggered {
                                     log::info!(
                                         "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
@@ -4067,7 +4096,7 @@ impl Engine {
             && clip.len() >= 8000
         {
             let trimmed = crate::bio::trim_for_bio(&clip);
-            let threshold = (crate::bio::profile_threshold(&s, &p.id) - 0.12).max(0.58);
+            let threshold = (s.bio_filter_threshold.clamp(45.0, 95.0) / 100.0) as f32;
             if let Some(a) = self.bio.analyze(&trimmed)
                 && let Some((name, score)) = self.bio.best_similarity(&a.emb)
             {
@@ -4391,9 +4420,11 @@ impl Engine {
         let out = out.unwrap();
         let mut tick = Instant::now();
         let mut output_error = false;
+        let lim_snapshot = s.limits.clamped();
+        let play_buffer = lim_snapshot.effective_play_buffer();
+        let max_silent_session = lim_snapshot.effective_silent_session();
         loop {
-            /* Подаём звук в плеер небольшим окном упреждения (~2.5 с), чтобы ответы любой длины не переполняли буфер */
-            let received = if self.player.lag() >= Duration::from_millis(2500) {
+            let received = if play_buffer.is_some_and(|lim| self.player.lag() >= lim) {
                 std::thread::sleep(Duration::from_millis(20));
                 Err(RecvTimeoutError::Timeout)
             } else {
@@ -4646,7 +4677,7 @@ impl Engine {
                 self.leds.keep_alive();
             }
             let (delegations, work_finished_at) = x.dialog().work_status();
-            if session_stuck_silent(
+            if session_stuck_silent_with(
                 by_word,
                 answered,
                 speaking,
@@ -4654,6 +4685,7 @@ impl Engine {
                 x.dialog().user_turns(),
                 ready_at.max(work_finished_at.unwrap_or(ready_at)).elapsed(),
                 last_voice.max(work_finished_at).map(|t| t.elapsed()),
+                max_silent_session,
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 self.player.stop(true);
