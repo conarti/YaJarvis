@@ -570,7 +570,7 @@ fn build_client(network: &Value, force_http1_fresh: bool) -> Result<reqwest::Cli
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(300))
         .connect_timeout(Duration::from_secs(10));
     // Forcing the request version does not disable HTTP/2 negotiation over TLS.
     if force_http1_fresh {

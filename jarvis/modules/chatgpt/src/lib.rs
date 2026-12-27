@@ -276,7 +276,7 @@ fn client(network:&Value)->Result<reqwest::Client,String>{
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(300))
         .tcp_keepalive(Some(Duration::from_secs(20)))
         .pool_idle_timeout(Some(Duration::from_secs(120)))
         .http2_keep_alive_interval(Some(Duration::from_secs(20)))

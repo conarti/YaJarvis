@@ -24,6 +24,7 @@ CLI_LOCK = threading.Lock()
 HELIUM_EXE = Path(r"C:\Program Files\imput\Helium\Application\chrome.exe")
 HELIUM_USER_DATA = Path(os.environ.get("LOCALAPPDATA", "")) / "imput" / "Helium" / "User Data"
 SESSION_NAME = "jarvis-pc"
+_ACTIVE_MODE: str | None = None
 
 
 def _restore_foreground(prev_hwnd: int) -> None:
@@ -149,13 +150,17 @@ def _helium_extension_ready() -> bool:
     return bool(token) and HELIUM_EXE.exists() and HELIUM_USER_DATA.exists()
 
 
-def _ensure_open() -> str:
+def _ensure_open(force_check: bool = False) -> str:
     """Подключается к фоновой вкладке основного браузера Helium (с живой авторизацией хозяина),
     а если он недоступен - поднимает скрытый профиль Edge."""
+    global _ACTIVE_MODE
+    if _ACTIVE_MODE and not force_check:
+        return _ACTIVE_MODE
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     rc, lst = _run_cli(["list"], timeout=10.0)
     if rc == 0 and SESSION_NAME in lst and "(no browsers)" not in lst:
-        return "Helium (живая сессия хозяина)" if "extension" in lst.lower() or _helium_extension_ready() else "Edge (фоновый профиль)"
+        _ACTIVE_MODE = "Helium (живая сессия хозяина)" if "extension" in lst.lower() or _helium_extension_ready() else "Edge (фоновый профиль)"
+        return _ACTIVE_MODE
 
     prev_hwnd = int(user32.GetForegroundWindow() or 0)
 
@@ -188,7 +193,8 @@ def _ensure_open() -> str:
             trc, _ = _run_cli(["tab-list"], timeout=12.0, keep_extension_env=True)
             _restore_foreground(prev_hwnd)
             if trc == 0:
-                return "Helium (живая сессия хозяина)"
+                _ACTIVE_MODE = "Helium (живая сессия хозяина)"
+                return _ACTIVE_MODE
 
     # Фоллбэк: скрытый профиль Edge, если Helium закрыт и не удалось подключиться к расширению
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -226,7 +232,8 @@ def _ensure_open() -> str:
         raise RuntimeError(f"Не удалось открыть браузер на ПК: {out}")
     if STATE_FILE.exists():
         _run_cli(["state-load", str(STATE_FILE)], timeout=15.0, keep_extension_env=False)
-    return "Edge (фоновый профиль)"
+    _ACTIVE_MODE = "Edge (фоновый профиль)"
+    return _ACTIVE_MODE
 
 
 def _read_latest_snapshot(cli_output: str, max_chars: int, find_query: str = "") -> str:
@@ -275,7 +282,18 @@ def _read_latest_snapshot(cli_output: str, max_chars: int, find_query: str = "")
     return content
 
 
+def _exec_cli(args: list[str], timeout: float = 35.0) -> tuple[int, str]:
+    global _ACTIVE_MODE
+    rc, out = _run_cli(args, timeout=timeout)
+    if rc != 0 and ("is not open" in out or "is not attached" in out or "Daemon process exited" in out):
+        _ACTIVE_MODE = None
+        _ensure_open(force_check=True)
+        rc, out = _run_cli(args, timeout=timeout)
+    return rc, out
+
+
 def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
+    global _ACTIVE_MODE
     with CLI_LOCK:
         action = str(payload.get("action") or "open").strip().lower()
         url = str(payload.get("url") or "").strip()
@@ -285,6 +303,7 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
         max_chars = max(1000, min(16000, int(payload.get("max_chars") or 6000)))
 
         if action == "close":
+            _ACTIVE_MODE = None
             _run_cli(["detach"], timeout=8.0)
             _run_cli(["close"], timeout=8.0, keep_extension_env=False)
             return {"result": "Фоновая сессия браузера на ПК отключена."}
@@ -305,7 +324,7 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
         mode_label = _ensure_open()
 
         if action == "current_url":
-            rc, cur = _run_cli(["--raw", "eval", "location.href"], timeout=8.0)
+            rc, cur = _exec_cli(["--raw", "eval", "location.href"], timeout=8.0)
             cur_url = cur.strip().strip('"') if rc == 0 else ""
             return {"url": cur_url, "result": cur_url or "about:blank"}
 
@@ -315,23 +334,23 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
             if not url.startswith(("http://", "https://")):
                 url = "https://" + url
             cmd = ["tab-new", url] if payload.get("new_tab") else ["goto", url]
-            rc, out = _run_cli(cmd, timeout=30.0)
+            rc, out = _exec_cli(cmd, timeout=30.0)
             if rc == 0 and payload.get("settle_ms", 1000):
                 wait_s = max(0.0, min(5.0, float(payload.get("settle_ms", 1000)) / 1000.0))
                 if wait_s > 0:
                     time.sleep(wait_s)
-                    _, out = _run_cli(["snapshot"], timeout=15.0)
+                    _, out = _exec_cli(["snapshot"], timeout=15.0)
         elif action == "snapshot":
             if payload.get("tab_index") is not None:
                 idx = int(payload["tab_index"])
                 if idx >= 0:
-                    _run_cli(["tab-select", str(idx)], timeout=8.0)
+                    _exec_cli(["tab-select", str(idx)], timeout=8.0)
             args = ["snapshot"]
             if payload.get("depth"):
                 args.append(f"--depth={int(payload['depth'])}")
             if ref:
                 args.append(ref)
-            rc, out = _run_cli(args, timeout=15.0)
+            rc, out = _exec_cli(args, timeout=15.0)
         elif action == "find":
             q = find_text or text
             if not q:
@@ -340,66 +359,66 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
             if payload.get("regex"):
                 args.append("--regex")
             args.append(q)
-            rc, out = _run_cli(args, timeout=15.0)
+            rc, out = _exec_cli(args, timeout=15.0)
             if rc != 0:
                 raise RuntimeError(out)
             return {"result": out[:max_chars]}
         elif action == "click":
             if not ref:
                 raise ValueError("Для action=click укажи ref элемента из снапшота.")
-            rc, out = _run_cli(["click", ref], timeout=15.0)
+            rc, out = _exec_cli(["click", ref], timeout=15.0)
         elif action == "dblclick":
             if not ref:
                 raise ValueError("Для action=dblclick укажи ref элемента.")
-            rc, out = _run_cli(["dblclick", ref], timeout=15.0)
+            rc, out = _exec_cli(["dblclick", ref], timeout=15.0)
         elif action == "hover":
             if not ref:
                 raise ValueError("Для action=hover укажи ref элемента.")
-            rc, out = _run_cli(["hover", ref], timeout=15.0)
+            rc, out = _exec_cli(["hover", ref], timeout=15.0)
         elif action == "fill":
             if not ref:
                 raise ValueError("Для action=fill укажи ref поля ввода.")
             args = ["fill", ref, text]
             if payload.get("press_enter") or payload.get("submit"):
                 args.append("--submit")
-            rc, out = _run_cli(args, timeout=15.0)
+            rc, out = _exec_cli(args, timeout=15.0)
         elif action == "type":
-            rc, out = _run_cli(["type", text], timeout=15.0)
+            rc, out = _exec_cli(["type", text], timeout=15.0)
         elif action == "select":
             if not ref:
                 raise ValueError("Для action=select укажи ref элемента.")
-            rc, out = _run_cli(["select", ref, text], timeout=15.0)
+            rc, out = _exec_cli(["select", ref, text], timeout=15.0)
         elif action == "press":
             key = str(payload.get("key") or "Enter").strip()
-            rc, out = _run_cli(["press", key], timeout=10.0)
+            rc, out = _exec_cli(["press", key], timeout=10.0)
         elif action == "scroll":
             dy = int(payload.get("scroll_delta") or 750)
-            rc, out = _run_cli(["mousewheel", "0", str(dy)], timeout=10.0)
+            rc, out = _exec_cli(["mousewheel", "0", str(dy)], timeout=10.0)
             if rc == 0:
                 time.sleep(0.25)
-                _, out = _run_cli(["snapshot"], timeout=15.0)
+                _, out = _exec_cli(["snapshot"], timeout=15.0)
         elif action == "back":
-            rc, out = _run_cli(["go-back"], timeout=15.0)
+            rc, out = _exec_cli(["go-back"], timeout=15.0)
         elif action == "reload":
-            rc, out = _run_cli(["reload"], timeout=20.0)
+            rc, out = _exec_cli(["reload"], timeout=20.0)
         elif action == "tabs":
-            rc, out = _run_cli(["tab-list"], timeout=10.0)
+            rc, out = _exec_cli(["tab-list"], timeout=10.0)
             return {"result": out}
         elif action == "switch_tab":
             idx = str(max(0, int(payload.get("tab_index") or 0)))
-            rc, out = _run_cli(["tab-select", idx], timeout=10.0)
+            rc, out = _exec_cli(["tab-select", idx], timeout=10.0)
         elif action == "close_tab":
             args = ["tab-close"]
             if payload.get("tab_index") is not None:
                 args.append(str(int(payload["tab_index"])))
-            rc, out = _run_cli(args, timeout=10.0)
+            rc, out = _exec_cli(args, timeout=10.0)
         elif action == "eval":
             if not text:
                 raise ValueError("Для action=eval передай JS-выражение в поле text.")
             args = ["--raw", "eval", text]
             if ref:
                 args.append(ref)
-            rc, out = _run_cli(args, timeout=15.0)
+            rc, out = _exec_cli(args, timeout=15.0)
             if rc != 0:
                 raise RuntimeError(out)
             return {"result": out[:max_chars]}
