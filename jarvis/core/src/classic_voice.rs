@@ -152,7 +152,7 @@ impl Classic {
                     }
                 },
                 heard=hearing.join_next(),if !hearing.is_empty()=>{
-                    actor.dialog.working(-1);
+                    actor.dialog.checking_audio(-1);
                     let Some(Ok((phrase,heard)))=heard else { continue };
                     match heard {
                         // Более новая фраза уже получила ответ: опоздавшая старая не нужна.
@@ -182,8 +182,11 @@ impl Classic {
                     }
                     vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
                     let (started,finished)=vad.feed_chunks(&pcm);
-                    if vad.speaking {
-                        actor.dialog.confirmed_speech(std::time::Instant::now());
+                    actor.dialog.set_vad_capturing(vad.speaking);
+                    if vad.speaking && actor.dialog.user_turns() == 0 {
+                        /* В первой реплике отмечаем живую речь сразу, чтобы ложное срабатывание 5 с не закрыло вопрос;
+                           после первого ответа таймер тишины продлевают только распознанные слова */
+                        actor.dialog.heard_input(std::time::Instant::now());
                     }
                     if started && barge && !verify_bio_before_barge && actor.sounding.load(Ordering::SeqCst) {
                         tasks.abort_all();
@@ -197,7 +200,7 @@ impl Classic {
                         }
                         phrases+=1;
                         let me=actor.clone();let context=context.clone();let phrase=phrases;
-                        actor.dialog.working(1);hearing.spawn(async move{(phrase,me.recognize(&context,utt).await)});
+                        actor.dialog.checking_audio(1);hearing.spawn(async move{(phrase,me.recognize(&context,utt).await)});
                         if single_reply {
                             break;
                         }

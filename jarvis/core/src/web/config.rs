@@ -247,7 +247,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                     | "limit_tool_images" | "limit_screencast" | "limit_echo_tail" | "limit_min_speech"
                     | "limit_click_filter" | "limit_barge_rms" | "limit_barge_hold"
                     | "limit_play_buffer" | "limit_silent_session"
-                    | "limit_unanswered_wake" | "limit_utterance" => {
+                    | "limit_unanswered_wake" | "limit_utterance" | "limit_stop_verify" => {
                         let b = lv.as_bool().ok_or_else(|| invalid(format!("limits.{lk} должен быть true/false")))?;
                         out[k][lk] = b.into();
                     }

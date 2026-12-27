@@ -101,6 +101,7 @@
     max_utterance_s: 45,
     limit_silent_session: true,
     silent_session_s: 45,
+    limit_stop_verify: true,
   };
   const toolLimitRanges = [
     {
@@ -308,6 +309,7 @@
         limit_unanswered_wake: false,
         limit_utterance: false,
         limit_silent_session: false,
+        limit_stop_verify: false,
       },
     }), "Все ограничения отключены");
   }
@@ -866,6 +868,9 @@
   {#each playbackLimitRanges as r (r.key)}
     {@render limitItem(r)}
   {/each}
+  {@render toggle("Строгая перепроверка завершения разговора", "limits.limit_stop_verify", limits.limit_stop_verify !== false,
+    (v) => patchLimit("limit_stop_verify", v, v ? "Перепроверка завершения включена" : "Перепроверка завершения выключена"),
+    "Перепроверяет с учётом предыдущей реплики ассистента, что вы действительно попросили закончить диалог. Если выключить, решение закрыть разговор принимается сразу без второго запроса.")}
   <div class="f">
     <label for="limits-disable-all">Быстрое управление</label>
     <span class="ctl">

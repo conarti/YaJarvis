@@ -41,7 +41,8 @@ pub struct ActiveWake {
     pub prob: f32,
 }
 
-pub type StopIntentVerifier = Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<bool, String>> + Send + Sync>;
+pub type StopIntentVerifier =
+    Arc<dyn Fn(String, String) -> crate::plugins::BoxFut<Result<bool, String>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct VoiceSessionContext {
@@ -1343,8 +1344,10 @@ impl Tools {
                 .is_some_and(|(id, t)| *id == snap.turn_id && t == &snap.text)
             {
                 false
+            } else if !self.store.with(|s| s.limits.limit_stop_verify) {
+                true
             } else if let Some(verify) = &ctx.verify_stop_intent {
-                match verify(snap.text.clone()).await {
+                match verify(snap.prev_bot.clone(), snap.text.clone()).await {
                     Ok(true) => true,
                     Ok(false) => {
                         *self.last_stop_denied.lock().unwrap() = Some((snap.turn_id, snap.text.clone()));
@@ -1862,6 +1865,7 @@ mod tests {
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
                 turn_id: 0,
                 text: String::new(),
+                prev_bot: String::new(),
                 user_turns: 0,
                 turn_complete: false,
                 user_finalized: false,
@@ -2107,6 +2111,7 @@ mod tests {
         let mk_snap = |turn_id: i64, text: &str| crate::session::UserTurnSnapshot {
             turn_id,
             text: text.to_string(),
+            prev_bot: String::new(),
             user_turns: 1,
             turn_complete: false,
             user_finalized: true,
@@ -2135,7 +2140,7 @@ mod tests {
             verify_stop_intent: Some({
                 let calls = verifier_calls.clone();
                 let res = verifier_result.clone();
-                Arc::new(move |_text| {
+                Arc::new(move |_prev_bot, _text| {
                     let calls = calls.clone();
                     let res = res.clone();
                     Box::pin(async move {
@@ -2406,6 +2411,7 @@ mod tests {
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
                 turn_id: 1,
                 text: "включи мою волну".into(),
+                prev_bot: String::new(),
                 user_turns: 1,
                 turn_complete: false,
                 user_finalized: true,

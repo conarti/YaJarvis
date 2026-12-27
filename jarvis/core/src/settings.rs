@@ -288,6 +288,8 @@ pub struct LimitsSettings {
     #[serde(default = "default_true")]
     pub limit_utterance: bool,
     pub max_utterance_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_stop_verify: bool,
 }
 
 impl Default for LimitsSettings {
@@ -323,6 +325,7 @@ impl Default for LimitsSettings {
             unanswered_wake_s: 25,
             limit_utterance: true,
             max_utterance_s: 45,
+            limit_stop_verify: true,
         }
     }
 }

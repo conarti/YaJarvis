@@ -63,10 +63,13 @@ struct DState {
     last_input: Option<Instant>,
     last_speech: Option<Instant>,
     delegations: i32,
+    checking_audio: i32,
+    vad_capturing: bool,
     last_work_finished_at: Option<Instant>,
     turn: i64,
     turn_user: String,
     turn_bot: String,
+    prev_bot: String,
     /// Итог инструментов («Включил …») — в конце ответа, даже если голос модели ещё дописывается.
     turn_note: String,
     turn_bot_t0: Option<Instant>,
@@ -97,6 +100,7 @@ struct DState {
 pub struct UserTurnSnapshot {
     pub turn_id: i64,
     pub text: String,
+    pub prev_bot: String,
     pub user_turns: usize,
     pub turn_complete: bool,
     pub user_finalized: bool,
@@ -250,6 +254,10 @@ impl Dialog {
     }
 
     fn next_turn(&self, st: &mut DState) {
+        let prev = turn_answer(st);
+        if !prev.is_empty() {
+            st.prev_bot = prev;
+        }
         self.finish_turn_locked(st);
         st.turn = self.journal.new_turn(&self.route, &st.model);
         self.journal.update(st.turn, |t| t.live = true);
@@ -497,7 +505,19 @@ impl Dialog {
     /// Read together so completion cannot expose zero tasks with an old silence deadline.
     pub fn work_status(&self) -> (i32, Option<Instant>) {
         let st = self.st.lock().unwrap();
-        (st.delegations, st.last_work_finished_at)
+        let active = st.delegations + st.checking_audio + i32::from(st.vad_capturing);
+        (active, st.last_work_finished_at)
+    }
+
+    /// Удерживает сессию от закрытия на время записи фразы в VAD и проверки биометрии/STT,
+    /// но не сбрасывает таймер тишины, если в звуке в итоге не оказалось слов.
+    pub fn set_vad_capturing(&self, active: bool) {
+        self.st.lock().unwrap().vad_capturing = active;
+    }
+
+    pub fn checking_audio(&self, delta: i32) {
+        let mut st = self.st.lock().unwrap();
+        st.checking_audio = (st.checking_audio + delta).max(0);
     }
 
     pub fn awaiting_tool_reply(&self) -> bool {
@@ -527,9 +547,16 @@ impl Dialog {
     pub fn user_turn_snapshot(&self) -> UserTurnSnapshot {
         let st = self.st.lock().unwrap();
         let now = Instant::now();
+        let current_bot = turn_answer(&st);
+        let prev_bot = if !current_bot.is_empty() {
+            current_bot
+        } else {
+            st.prev_bot.trim().to_string()
+        };
         UserTurnSnapshot {
             turn_id: st.turn,
             text: st.turn_user.trim().to_string(),
+            prev_bot,
             user_turns: st.user_turns,
             turn_complete: st.turn_complete,
             user_finalized: st.user_finalized,
@@ -631,6 +658,8 @@ impl Dialog {
             (_, input) => input,
         };
         st.delegations == 0
+            && st.checking_audio == 0
+            && !st.vad_capturing
             && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
     }
 
@@ -937,6 +966,24 @@ mod tests {
         assert!(d.awaiting_tool_reply());
         d.provider_turn_complete();
         assert!(!d.awaiting_tool_reply());
+    }
+
+    #[test]
+    fn rejected_or_empty_stt_checks_hold_close_briefly_without_resetting_idle_timer() {
+        let d = Dialog::new(Arc::new(Journal::default()), "классический", "gemini");
+        d.on_user("Спасибо");
+        d.on_bot("Пожалуйста, обращайся!");
+        d.provider_turn_complete();
+        let answered = d.st.lock().unwrap().last_activity.unwrap();
+        /* На 4-й секунде проскочил шум: пока идут VAD и STT, не закрываем сессию,
+           но когда STT вернул пустоту, на 9-й секунде диалог закрывается вовремя */
+        d.set_vad_capturing(true);
+        assert!(!d.idle_at(8.0, answered + Duration::from_secs(9)));
+        d.set_vad_capturing(false);
+        d.checking_audio(1);
+        assert!(!d.idle_at(8.0, answered + Duration::from_secs(9)));
+        d.checking_audio(-1);
+        assert!(d.idle_at(8.0, answered + Duration::from_secs(9)));
     }
 
     #[test]

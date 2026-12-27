@@ -4272,6 +4272,7 @@ impl Engine {
                             || crate::session::UserTurnSnapshot {
                                 turn_id: 0,
                                 text: String::new(),
+                                prev_bot: String::new(),
                                 user_turns: 0,
                                 turn_complete: false,
                                 user_finalized: false,
@@ -4287,14 +4288,14 @@ impl Engine {
                 let store = self.store.clone();
                 let profile = p.clone();
                 let gemini_pool = self.gemini_pool.clone();
-                Arc::new(move |text: String| {
+                Arc::new(move |prev_bot: String, text: String| {
                     let host = host.clone();
                     let store = store.clone();
                     let profile = profile.clone();
                     let gemini_pool = gemini_pool.clone();
                     Box::pin(async move {
                         let s = store.get();
-                        crate::llm::verify_user_stop_intent(&host, &s, &profile, &text, Some(gemini_pool.as_ref())).await
+                        crate::llm::verify_user_stop_intent(&host, &s, &profile, &prev_bot, &text, Some(gemini_pool.as_ref())).await
                     })
                 })
             }),
@@ -4936,7 +4937,8 @@ impl Engine {
             }
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
-            let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
+            let any_pending = working || delegations > 0;
+            let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !any_pending
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
             if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
