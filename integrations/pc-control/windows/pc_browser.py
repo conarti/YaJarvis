@@ -2,6 +2,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -25,6 +26,7 @@ HELIUM_EXE = Path(r"C:\Program Files\imput\Helium\Application\chrome.exe")
 HELIUM_USER_DATA = Path(os.environ.get("LOCALAPPDATA", "")) / "imput" / "Helium" / "User Data"
 SESSION_NAME = "jarvis-pc"
 _ACTIVE_MODE: str | None = None
+_TAB_LINE_RE = re.compile(r"^\s*-\s*(\d+):\s*(?:\(current\)\s*)?\[(.*?)\]\((.*?)\)\s*$")
 
 
 def _restore_foreground(prev_hwnd: int) -> None:
@@ -292,6 +294,37 @@ def _exec_cli(args: list[str], timeout: float = 35.0) -> tuple[int, str]:
     return rc, out
 
 
+def _parse_tabs(tab_list_output: str) -> list[tuple[int, str, str]]:
+    tabs: list[tuple[int, str, str]] = []
+    for ln in tab_list_output.splitlines():
+        m = _TAB_LINE_RE.match(ln)
+        if m:
+            tabs.append((int(m.group(1)), m.group(2), m.group(3)))
+    return tabs
+
+
+def _close_matching_tabs(query: str) -> str:
+    rc, listing = _exec_cli(["tab-list"], timeout=10.0)
+    if rc != 0:
+        raise RuntimeError(listing)
+    tabs = _parse_tabs(listing)
+    q = query.strip().lower()
+    if not q:
+        return "Укажи подстроку URL или заголовка в url/find_text для пакетного закрытия вкладок.\n" + listing
+    matched = [idx for idx, title, tab_url in tabs if q in tab_url.lower() or q in title.lower()]
+    if not matched:
+        return f"Вкладок с «{query}» не найдено.\n{listing}"
+    if len(matched) >= len(tabs):
+        _exec_cli(["tab-new", "about:blank"], timeout=10.0)
+    closed = 0
+    for idx in sorted(matched, reverse=True):
+        crc, _ = _exec_cli(["tab-close", str(idx)], timeout=10.0)
+        if crc == 0:
+            closed += 1
+    _, after = _exec_cli(["tab-list"], timeout=10.0)
+    return f"Закрыто вкладок по фильтру «{query}»: {closed}.\n{after}"
+
+
 def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
     global _ACTIVE_MODE
     with CLI_LOCK:
@@ -327,6 +360,9 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
             rc, cur = _exec_cli(["--raw", "eval", "location.href"], timeout=8.0)
             cur_url = cur.strip().strip('"') if rc == 0 else ""
             return {"url": cur_url, "result": cur_url or "about:blank"}
+
+        if action == "close_tabs":
+            return {"result": _close_matching_tabs(url or find_text or text)}
 
         if action == "open":
             if not url:
@@ -408,10 +444,15 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
             idx = str(max(0, int(payload.get("tab_index") or 0)))
             rc, out = _exec_cli(["tab-select", idx], timeout=10.0)
         elif action == "close_tab":
+            if (url or find_text) and payload.get("tab_index") in (None, 0, ""):
+                return {"result": _close_matching_tabs(url or find_text)}
             args = ["tab-close"]
             if payload.get("tab_index") is not None:
                 args.append(str(int(payload["tab_index"])))
             rc, out = _exec_cli(args, timeout=10.0)
+            if rc != 0:
+                _, listing = _exec_cli(["tab-list"], timeout=10.0)
+                return {"result": f"Вкладка не закрыта (индекс уже сместился). Текущие вкладки:\n{listing}"}
         elif action == "eval":
             if not text:
                 raise ValueError("Для action=eval передай JS-выражение в поле text.")

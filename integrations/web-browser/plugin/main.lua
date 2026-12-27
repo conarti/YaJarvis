@@ -1,4 +1,6 @@
-local active_backend = "server"
+local active_backend = "auto"
+local pc_probe_online = nil
+local pc_probe_at = 0
 
 local function trim(s)
   return type(s) == "string" and s:match("^%s*(.-)%s*$") or ""
@@ -25,7 +27,7 @@ end
 
 local function call_endpoint(host, port, token, label, method, route, payload, timeout_ms, raw_reply)
   if token == "" then
-    return nil, "Не задан токен для " .. label .. " в настройках плагина."
+    return nil, "Не задан токен для " .. label .. " в настройках плагина.", false
   end
   local url = string.format("http://%s:%d%s", host, port, route)
   local headers = {
@@ -43,23 +45,23 @@ local function call_endpoint(host, port, token, label, method, route, payload, t
   end
   local ok, res = pcall(jarvis.fetch, url, opts)
   if not ok or type(res) ~= "table" then
-    return nil, "Не удалось связаться с " .. label .. "."
+    return nil, "Не удалось связаться с " .. label .. ".", true
   end
   if not res.ok then
     local pok, data = pcall(jarvis.json.decode, res.body or "")
     if pok and type(data) == "table" and type(data.error) == "string" then
-      return nil, data.error
+      return nil, data.error, false
     end
-    return nil, label .. " вернул HTTP " .. tostring(res.status)
+    return nil, label .. " вернул HTTP " .. tostring(res.status), false
   end
   if raw_reply then
-    return res.body, nil
+    return res.body, nil, false
   end
   local pok, data = pcall(jarvis.json.decode, res.body or "")
   if not pok or type(data) ~= "table" then
-    return nil, "Некорректный JSON от " .. label .. "."
+    return nil, "Некорректный JSON от " .. label .. ".", false
   end
-  return data, nil
+  return data, nil, false
 end
 
 local function call_server(method, route, payload, timeout_ms, raw_reply)
@@ -69,20 +71,20 @@ end
 
 local function call_pc_browser(method, route, payload, timeout_ms, raw_reply)
   local _, _, _, pc_host, pc_port, pc_token = cfg()
-  return call_endpoint(pc_host, pc_port, pc_token, "фонового браузера на ПК", method, route, payload, timeout_ms, raw_reply)
+  return call_endpoint(pc_host, pc_port, pc_token, "браузера на ПК", method, route, payload, timeout_ms, raw_reply)
 end
 
-local function looks_blocked_by_antibot(raw_body)
-  if type(raw_body) ~= "string" then return false end
-  if raw_body:find("Page Title: Just a moment...", 1, true)
-    or raw_body:find("Page Title: Один момент", 1, true)
-    or raw_body:find("Attention Required! | Cloudflare", 1, true)
-    or (raw_body:find("HTTP status: 403", 1, true) and raw_body:find("cloudflare", 1, true))
-    or (raw_body:find("HTTP status: 403", 1, true) and raw_body:find("Just a moment", 1, true))
-  then
-    return true
+local function is_pc_online(force)
+  local _, _, _, pc_host, pc_port, pc_token = cfg()
+  if pc_token == "" then return false end
+  local now = jarvis.now()
+  if not force and pc_probe_online ~= nil and (now - pc_probe_at) < 15000 then
+    return pc_probe_online
   end
-  return false
+  local data, err = call_endpoint(pc_host, pc_port, pc_token, "ПК", "GET", "/health", nil, 900, false)
+  pc_probe_online = (not err and type(data) == "table" and data.ok == true)
+  pc_probe_at = now
+  return pc_probe_online
 end
 
 local function fallback_station_reader(target_url)
@@ -153,7 +155,7 @@ local function sync_cookies_flow(domain_filter)
     end
   end
 
-  if (not cookies or #cookies == 0) and pc_token ~= "" then
+  if (not cookies or #cookies == 0) and pc_token ~= "" and is_pc_online(false) then
     local pc_url = string.format("http://%s:%d/cookies/export", pc_host, pc_port)
     local ok, res = pcall(jarvis.fetch, pc_url, {
       method = "POST",
@@ -162,7 +164,7 @@ local function sync_cookies_flow(domain_filter)
         ["Content-Type"] = "application/json"
       },
       body = jarvis.json.encode({ domain = domain_filter or "" }),
-      timeout_ms = 12000
+      timeout_ms = 10000
     })
     if ok and type(res) == "table" and res.ok then
       local pok, data = pcall(jarvis.json.decode, res.body or "")
@@ -174,7 +176,7 @@ local function sync_cookies_flow(domain_filter)
   end
 
   if not cookies or #cookies == 0 then
-    return "Куки ещё не экспортированы. Если на сайте нужен вход в аккаунт, вызови action=\"login_on_pc\" с url сайта (на ПК откроется окно профиля Джарвиса для разового входа), либо вставь JSON кук в настройки плагина «Веб-браузер Джарвиса»."
+    return "Нет подготовленного JSON кук. Пока ПК включён, браузер работает напрямую через твою живую сессию Helium без переноса кук."
   end
 
   local imported_targets = {}
@@ -182,10 +184,10 @@ local function sync_cookies_flow(domain_filter)
   if not err and data then
     table.insert(imported_targets, "серверный браузер")
   end
-  if pc_token ~= "" then
+  if pc_token ~= "" and is_pc_online(false) then
     local pc_data, pc_err = call_pc_browser("POST", "/browser/cookies", { cookies = cookies }, 25000, false)
     if not pc_err and pc_data then
-      table.insert(imported_targets, "фоновый браузер на ПК")
+      table.insert(imported_targets, "браузер на ПК")
     end
   end
   if #imported_targets == 0 then
@@ -201,7 +203,7 @@ local function open_url_on_pc(target_url)
   end
   if target_url == "" then
     local cur, err
-    if active_backend == "pc" then
+    if active_backend == "pc" or is_pc_online(false) then
       cur, err = call_pc_browser("POST", "/browser", { action = "current_url" }, 10000, false)
     else
       cur, err = call_server("POST", "/browser", { action = "current_url" }, 10000, false)
@@ -210,7 +212,7 @@ local function open_url_on_pc(target_url)
     target_url = type(cur.url) == "string" and cur.url or ""
   end
   if target_url == "" or target_url == "about:blank" then
-    return "В браузере Джарвиса сейчас нет открытой страницы."
+    return "Сейчас нет открытой страницы для вывода на экран."
   end
   local pc_url = string.format("http://%s:%d/quick", pc_host, pc_port)
   local ok, res = pcall(jarvis.fetch, pc_url, {
@@ -225,37 +227,33 @@ local function open_url_on_pc(target_url)
   if not ok or type(res) ~= "table" or not res.ok then
     return "Не удалось открыть ссылку на ПК (проверь, включён ли компьютер)."
   end
-  return "Открыл страницу " .. target_url .. " на экране компьютера."
+  return "Открыл страницу " .. target_url .. " в видимом окне на экране компьютера."
 end
 
 local function check_health()
   local parts = {}
+  if is_pc_online(true) then
+    table.insert(parts, "Домашний ПК (Helium): активен (основной)")
+  else
+    table.insert(parts, "Домашний ПК: выключен")
+  end
   local data, err = call_server("GET", "/health", nil, 6000, false)
   if err then
-    table.insert(parts, "Сервер: недоступен (" .. err .. ")")
+    table.insert(parts, "Сервер 24/7: недоступен (" .. err .. ")")
   else
     local st = data.browser_running and "активен" or "готов"
-    table.insert(parts, "Сервер 24/7: " .. st)
-  end
-  local _, _, _, pc_host, pc_port, pc_token = cfg()
-  if pc_token ~= "" then
-    local pdata, perr = call_endpoint(pc_host, pc_port, pc_token, "ПК", "GET", "/health", nil, 3000, false)
-    if not perr and pdata then
-      table.insert(parts, "Фоновый браузер ПК: на связи")
-    else
-      table.insert(parts, "ПК: выключен или вне сети")
-    end
+    table.insert(parts, "Сервер 24/7 (Xvfb): " .. st)
   end
   return table.concat(parts, " · ")
 end
 
 local function execute_browser_action(args)
   local _, _, _, _, _, pc_token = cfg()
-  local prefer = type(args.backend) == "string" and args.backend or ""
+  local prefer = type(args.backend) == "string" and args.backend or "auto"
 
   if args.action == "login_on_pc" then
-    if pc_token == "" then
-      return "Не задан токен сервиса ПК в настройках плагина веб-браузера."
+    if pc_token == "" or not is_pc_online(true) then
+      return "Компьютер сейчас выключен или недоступен по локальной сети."
     end
     local raw, err = call_pc_browser("POST", "/browser", {
       action = "login_window",
@@ -266,50 +264,37 @@ local function execute_browser_action(args)
     return raw
   end
 
-  if prefer == "pc" and pc_token ~= "" then
-    local raw, err = call_pc_browser("POST", "/browser", args, 45000, true)
-    if not err then
+  -- Корневой приоритет: пока домашний ПК включён (и явно не запрошен только сервер),
+  -- ведём всю сессию в одном месте - в живом Helium хозяина на домашнем IP без распыления вкладок.
+  if prefer ~= "server" and pc_token ~= "" and is_pc_online(false) then
+    local pc_raw, pc_err, net_fail = call_pc_browser("POST", "/browser", args, 55000, true)
+    if not pc_err then
       active_backend = "pc"
-      jarvis.status("Браузер (домашний ПК)")
-      return raw
+      jarvis.status("Браузер (Helium на ПК)")
+      return pc_raw
     end
+    if net_fail then
+      pc_probe_online = false
+      pc_probe_at = jarvis.now()
+    elseif prefer == "pc" then
+      return pc_err
+    end
+  elseif prefer == "pc" then
+    return "Домашний компьютер сейчас выключен. Оставь backend=\"auto\", чтобы выполнить запрос через серверный браузер 24/7."
   end
 
-  -- Если текущая открытая страница уже ведётся в фоновом браузере на ПК (например после обхода 403),
-  -- все последующие click/find/scroll выполняем там же, пока не откроют новый URL.
-  if args.action ~= "open" and active_backend == "pc" and pc_token ~= "" and prefer ~= "server" then
-    local raw, err = call_pc_browser("POST", "/browser", args, 45000, true)
-    if not err then
-      jarvis.status("Браузер (домашний ПК)")
-      return raw
-    end
+  -- Когда ПК выключен (или явно выбран backend="server") - работаем в полноценном Xvfb-браузере на сервере 24/7
+  local raw, err = call_server("POST", "/browser", args, 45000, true)
+  if not err then
     active_backend = "server"
-  end
-
-  local raw, err = call_server("POST", "/browser", args, 40000, true)
-  if not err and not looks_blocked_by_antibot(raw) then
-    active_backend = "server"
-    jarvis.status("Браузер (сервер)")
+    jarvis.status("Браузер (сервер 24/7)")
     return raw
   end
 
-  -- Авто-переключение на невидимый фоновый браузер домашнего ПК при блокировке VPS датацентра (403 Cloudflare) или сбое сервера
-  if pc_token ~= "" then
-    local pc_raw, pc_err = call_pc_browser("POST", "/browser", args, 45000, true)
-    if not pc_err then
-      active_backend = "pc"
-      jarvis.status("Браузер (домашний ПК)")
-      return pc_raw
-    end
+  if args.action == "open" and type(args.url) == "string" and args.url ~= "" then
+    return fallback_station_reader(args.url)
   end
-
-  if err then
-    if args.action == "open" and type(args.url) == "string" and args.url ~= "" then
-      return fallback_station_reader(args.url)
-    end
-    return err
-  end
-  return raw
+  return err
 end
 
 return {
@@ -317,6 +302,8 @@ return {
     jarvis.status("Готов")
   end,
   configure = function()
+    pc_probe_online = nil
+    pc_probe_at = 0
     jarvis.status("Настройки обновлены")
   end,
   panel_action = function(req)
@@ -331,7 +318,7 @@ return {
   tools = {
     {
       name = "web_browser",
-      description = "Собственный быстрый браузер Джарвиса на базе playwright-cli: сервер 24/7 + прямое подключение к фоновой группе вкладок основного браузера Helium хозяина на ПК (где уже открыта его живая авторизация на PoE2 Trade, Mobalytics, YouTube, Twitch и любых сайтах с защитой Cloudflare, вообще без переноса кук!). Не перехватывает мышь и не сворачивает игру. ВСЕГДА используй web_browser вместо скриншотов экрана для чтения сайтов, поиска предметов на трейде (для PoE2 Trade или защищённых сайтов можно сразу передать backend=\"pc\"), гайдов, билдов и форумов. Возвращает удобное текстовое ARIA-дерево элементов с метками ref (e1, e2, e15...) для мгновенных кликов (action=\"click\", ref=\"e15\"), ввода в фильтры (action=\"fill\") и поиска текста (action=\"find\", find_text=\"...\").",
+      description = "Собственный быстрый браузер ассистента на базе playwright-cli. Когда домашний ПК включён - автоматически работает в фоновой группе вкладок основного браузера Helium хозяина (домашний IP и все живые авторизации на Ozon, PoE2 Trade, Mobalytics, YouTube, Twitch), не трогая мышь и не сворачивая игру. Когда ПК выключен - автоматически работает через круглосуточный Xvfb-браузер на выделенном сервере. Возвращает текстовое ARIA-дерево элементов с метками ref (e1, e2, e15...) для кликов (action=\"click\", ref=\"e15\"), ввода (action=\"fill\") и поиска по странице (action=\"find\", find_text=\"...\"). ВАЖНО: 1) фоновые вкладки не видны поверх игры - если хозяин просит именно открыть/показать страницу или поиск ЕМУ на экране, вызови action=\"open_on_pc\"; если просто читал данные сам - не говори, что вкладка открыта перед глазами; 2) чтобы быстро закрыть все открытые тобой вкладки сайта за один шаг, вызывай action=\"close_tabs\" с подстрокой домена в url (например url=\"ozon.ru\").",
       parameters = {
         type = "object",
         properties = {
@@ -353,17 +340,18 @@ return {
               "tabs",
               "switch_tab",
               "close_tab",
+              "close_tabs",
               "eval",
               "sync_cookies",
               "login_on_pc",
               "open_on_pc",
               "close"
             },
-            description = "Команда браузера: open (открыть url), find (найти фрагмент текста на странице), click/hover/fill/select (по ref вроде e15 из ARIA-снапшота), scroll (прокрутка), login_on_pc (открыть окно разового входа в аккаунт для профиля Джарвиса), sync_cookies (импорт JSON кук), open_on_pc (показать страницу хозяину на мониторе ПК)."
+            description = "Команда браузера: open (открыть url), find (найти фрагмент текста на странице), click/hover/fill/select (по ref вроде e15 из ARIA-снапшота), scroll (прокрутка), close_tabs (закрыть сразу все вкладки, чей URL или заголовок содержит подстроку из url/find_text), open_on_pc (вывести текущую или указанную страницу в видимое окно на мониторе ПК)."
           },
           url = {
             type = "string",
-            description = "Адрес страницы для open / login_on_pc / open_on_pc (или фильтр домена для sync_cookies)"
+            description = "Адрес страницы для open / open_on_pc, либо подстрока домена/заголовка для пакетного закрытия close_tabs (например ozon.ru)"
           },
           ref = {
             type = "string",
@@ -375,7 +363,7 @@ return {
           },
           find_text = {
             type = "string",
-            description = "Фильтр текста: возвращает только узлы снапшота вокруг нужного слова/названия"
+            description = "Фильтр текста: возвращает только узлы снапшота вокруг нужного слова/названия (или фильтр для close_tabs)"
           },
           press_enter = {
             type = "boolean",
@@ -391,7 +379,7 @@ return {
           },
           tab_index = {
             type = "integer",
-            description = "Индекс вкладки (0, 1, 2...) для switch_tab / close_tab"
+            description = "Индекс вкладки (0, 1, 2...) для switch_tab / close_tab / snapshot"
           },
           new_tab = {
             type = "boolean",
@@ -400,7 +388,7 @@ return {
           backend = {
             type = "string",
             enum = {"auto", "server", "pc"},
-            description = "Где выполнять запрос: auto (по умолчанию - сервер 24/7 с автопереключением на фоновый браузер ПК при 403 Cloudflare), pc (сразу фоновый браузер на домашнем ПК), server (только сервер)"
+            description = "Оставь auto (по умолчанию): автоматически использует Helium на домашнем ПК, пока ПК включён, и сервер 24/7, когда ПК выключен"
           },
           screenshot = {
             type = "boolean",

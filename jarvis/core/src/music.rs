@@ -1917,6 +1917,18 @@ impl Music {
         }
         let command = command(text);
         let normalized = fastcmd::norm_text(text);
+        let explicit_music_noun = ["трек", "песн", "музык", "ролик", "видео", "клип"]
+            .iter()
+            .any(|w| normalized.contains(w));
+        if let Some((op, _, _)) = &command
+            && matches!(*op, "next" | "prev")
+            && !explicit_music_noun
+            && !self.playing()
+            && !self.local_paused_recently()
+            && !self.state().proposal
+        {
+            return Some("Сейчас музыка не играет и подбор ролика не активен - команда относится к обычному разговору, а не к плееру.".into());
+        }
         let phone_only = [" по блютуз", " по блютусу", " по блютузу", " по bluetooth", " на телефоне", " с телефона"]
             .into_iter().find_map(|s| normalized.strip_suffix(s));
         if let Some((op, _, _)) = phone_only.and_then(self::command) {

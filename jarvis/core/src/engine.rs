@@ -3216,8 +3216,11 @@ impl Engine {
         } else {
             s.prompt_text(&p.prompt)
         };
-        if use_default_prompt || p.prompt == "jarvis" || p.prompt == "bro" {
-            text = text.replacen("Ты — Джарвис", &format!("Ты — «{phrase}»"), 1);
+        for prefix in ["Ты — Джарвис", "Ты - Джарвис", "Ты – Джарвис"] {
+            if text.contains(prefix) {
+                text = text.replacen(prefix, &format!("Ты - «{phrase}»"), 1);
+                break;
+            }
         }
         let persona = text.clone();
         let n = lang_name(&s.language);
