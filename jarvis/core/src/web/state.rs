@@ -330,7 +330,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
-                     "bio_enabled": s.bio_enabled, "bio_filter": s.bio_filter, "bio_filter_threshold": s.bio_filter_threshold.clamp(45.0, 95.0), "stt_strip_fillers": s.stt_strip_fillers, "stt_strip_events": s.stt_strip_events, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
+                     "bio_enabled": s.bio_enabled, "bio_filter": s.bio_filter, "bio_wake_threshold": s.bio_wake_threshold.clamp(40.0, 95.0), "bio_filter_threshold": s.bio_filter_threshold.clamp(45.0, 95.0), "stt_strip_fillers": s.stt_strip_fillers, "stt_strip_events": s.stt_strip_events, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,
                        "vqe_fallback_raw": vqe_st.as_ref().is_some_and(|st| st.fallback_raw),

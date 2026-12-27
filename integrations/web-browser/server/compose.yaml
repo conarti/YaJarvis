@@ -1,0 +1,16 @@
+services:
+  yajarvis-browser:
+    build: .
+    container_name: yajarvis-browser
+    restart: unless-stopped
+    shm_size: "512mb"
+    mem_limit: 900m
+    memswap_limit: 1400m
+    ports:
+      - "8790:8790"
+    environment:
+      - BROWSER_TOKEN=${BROWSER_TOKEN}
+      - BROWSER_PORT=8790
+      - DATA_DIR=/data
+    volumes:
+      - ./data:/data

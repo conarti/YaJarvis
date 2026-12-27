@@ -1,4 +1,6 @@
 import base64
+import ctypes
+import ctypes.wintypes as wintypes
 import io
 import os
 import shutil
@@ -34,6 +36,42 @@ INTERACTIVE_CONTROLS = {
     "SplitButtonControl",
 }
 
+TITLEBAR_BUTTON_NAMES = {
+    "свернуть",
+    "развернуть",
+    "восстановить",
+    "закрыть",
+    "minimize",
+    "maximize",
+    "restore",
+    "close",
+}
+TITLEBAR_AUTO_IDS = {
+    "minimize",
+    "maximize",
+    "close",
+    "minimizebutton",
+    "maximizebutton",
+    "closebutton",
+    "systemmenubar",
+}
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
 
 class ScreenMemory:
     def __init__(self) -> None:
@@ -50,13 +88,13 @@ class ScreenMemory:
 
     def resolve_point(self, element_id: int | None, nx: float | None, ny: float | None) -> tuple[int, int, str]:
         with self.lock:
-            if element_id is not None:
+            if element_id is not None and int(element_id) > 0:
                 item = self.elements.get(int(element_id))
                 if not item:
                     raise ValueError(f"Элемент [{element_id}] не найден. Сначала обнови снимок экрана.")
                 return item["px"], item["py"], item["label"]
             if nx is None or ny is None:
-                raise ValueError("Укажи element_id или координаты x и y (0..1000).")
+                raise ValueError("Укажи element_id (>0) или координаты x и y (0..1000).")
             b = self.box
             clamped_x = max(0.0, min(1000.0, float(nx)))
             clamped_y = max(0.0, min(1000.0, float(ny)))
@@ -133,7 +171,12 @@ def _collect_interactive(top_ctrl: auto.Control, box: dict[str, int], max_items:
         visited += 1
         try:
             ctype = ctrl.ControlTypeName
+            if ctype == "TitleBarControl":
+                continue
             if depth > 0 and ctype in INTERACTIVE_CONTROLS and not ctrl.IsOffscreen:
+                auto_id = (ctrl.AutomationId or "").strip().lower()
+                if auto_id in TITLEBAR_AUTO_IDS:
+                    continue
                 rect = ctrl.BoundingRectangle
                 w, h = rect.width(), rect.height()
                 if w >= 8 and h >= 8:
@@ -144,6 +187,8 @@ def _collect_interactive(top_ctrl: auto.Control, box: dict[str, int], max_items:
                         and box["top"] <= cy <= box["top"] + box["height"]
                     ):
                         name = (ctrl.Name or "").strip().replace("\n", " ").replace("\r", " ")
+                        if ctype == "ButtonControl" and name.lower() in TITLEBAR_BUTTON_NAMES and cy - box["top"] <= 64:
+                            continue
                         short_type = ctype.replace("Control", "")
                         nx = _norm(cx, box["left"], box["width"])
                         ny = _norm(cy, box["top"], box["height"])
@@ -169,7 +214,67 @@ def _collect_interactive(top_ctrl: auto.Control, box: dict[str, int], max_items:
     return elements, lines
 
 
-def capture_state(scope: str = "monitor", prefix_note: str = "") -> dict[str, Any]:
+def _capture_background_window_image(hwnd: int) -> tuple[Image.Image | None, dict[str, int] | None]:
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    if not hwnd or user32.IsIconic(hwnd):
+        return None, None
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None, None
+    w = rect.right - rect.left
+    h = rect.bottom - rect.top
+    if w < 80 or h < 60:
+        return None, None
+
+    hwnd_dc = user32.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        return None, None
+    mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+    bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+    try:
+        old = gdi32.SelectObject(mem_dc, bmp)
+        ok = user32.PrintWindow(hwnd, mem_dc, 2)
+        if not ok:
+            ok = user32.PrintWindow(hwnd, mem_dc, 0)
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = w
+        bmi.biHeight = -h
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+        buf = ctypes.create_string_buffer(w * h * 4)
+        lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+        gdi32.SelectObject(mem_dc, old)
+        if not ok or lines <= 0:
+            return None, None
+        img = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
+        return img, {"left": rect.left, "top": rect.top, "width": w, "height": h}
+    finally:
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(hwnd, hwnd_dc)
+
+
+def _find_window_by_title(query: str) -> auto.Control | None:
+    q = query.strip().lower()
+    if not q:
+        return None
+    for ctrl in auto.GetRootControl().GetChildren():
+        try:
+            if ctrl.ControlTypeName not in ("WindowControl", "PaneControl") or ctrl.IsOffscreen:
+                continue
+            title = (ctrl.Name or "").strip()
+            cls = (ctrl.ClassName or "").strip()
+            if title and (q in title.lower() or q in cls.lower()):
+                return ctrl
+        except Exception:
+            continue
+    return None
+
+
+def capture_state(scope: str = "monitor", prefix_note: str = "", window_title: str = "") -> dict[str, Any]:
     with auto.UIAutomationInitializerInThread():
         fg = auto.GetForegroundControl()
         top = fg
@@ -182,66 +287,108 @@ def capture_state(scope: str = "monitor", prefix_note: str = "") -> dict[str, An
 
         active_title = ((top.Name if top else "") or "Рабочий стол").strip()[:120]
         windows = list_top_windows(limit=12)
+        bg_note = ""
+        img: Image.Image | None = None
+        chosen: dict[str, int] = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+        inspect_ctrl = top
 
-        with mss.mss() as sct:
-            monitors = sct.monitors[1:] or sct.monitors
-            chosen = dict(monitors[0])
-            if top:
-                try:
-                    r = top.BoundingRectangle
-                    if r.width() > 60 and r.height() > 60:
-                        cx, cy = r.left + r.width() // 2, r.top + r.height() // 2
-                        for m in monitors:
-                            if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
-                                chosen = dict(m)
-                                break
-                        if scope == "window":
-                            left = max(chosen["left"], r.left)
-                            top_y = max(chosen["top"], r.top)
-                            right = min(chosen["left"] + chosen["width"], r.right)
-                            bottom = min(chosen["top"] + chosen["height"], r.bottom)
-                            if right - left > 80 and bottom - top_y > 80:
-                                chosen = {
-                                    "left": left,
-                                    "top": top_y,
-                                    "width": right - left,
-                                    "height": bottom - top_y,
-                                }
-                except Exception:
-                    pass
+        if window_title.strip():
+            target_ctrl = _find_window_by_title(window_title)
+            if target_ctrl is None:
+                win_names = ", ".join(f"«{w['title']}»" for w in windows[:8]) or "нет открытых окон"
+                return {"result": f"Окно «{window_title}» не найдено. Открытые окна: {win_names}."}
+            hwnd = int(target_ctrl.NativeWindowHandle or 0)
+            if hwnd and ctypes.windll.user32.IsIconic(hwnd):
+                return {
+                    "result": f"Окно «{target_ctrl.Name}» сейчас свёрнуто в панель задач - для веб-сайтов используй серверный инструмент web_browser или разверни окно."
+                }
+            bg_img, bg_box = _capture_background_window_image(hwnd)
+            if bg_img is not None and bg_box is not None:
+                img = bg_img
+                chosen = bg_box
+                inspect_ctrl = target_ctrl
+                bg_note = f"Снято фоновое окно «{(target_ctrl.Name or window_title).strip()[:100]}» без переключения из активного окна «{active_title}»."
 
-            raw = sct.grab(chosen)
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        if img is None:
+            with mss.mss() as sct:
+                monitors = sct.monitors[1:] or sct.monitors
+                chosen = dict(monitors[0])
+                mx, my = auto.GetCursorPos()
+                if scope == "cursor":
+                    for m in monitors:
+                        if m["left"] <= mx < m["left"] + m["width"] and m["top"] <= my < m["top"] + m["height"]:
+                            chosen = dict(m)
+                            break
+                    crop_size = 960
+                    half = crop_size // 2
+                    left = max(chosen["left"], min(mx - half, chosen["left"] + chosen["width"] - crop_size))
+                    top_y = max(chosen["top"], min(my - half, chosen["top"] + chosen["height"] - crop_size))
+                    right = min(chosen["left"] + chosen["width"], left + crop_size)
+                    bottom = min(chosen["top"] + chosen["height"], top_y + crop_size)
+                    chosen = {
+                        "left": left,
+                        "top": top_y,
+                        "width": max(80, right - left),
+                        "height": max(80, bottom - top_y),
+                    }
+                elif top:
+                    try:
+                        r = top.BoundingRectangle
+                        if r.width() > 60 and r.height() > 60:
+                            cx, cy = r.left + r.width() // 2, r.top + r.height() // 2
+                            for m in monitors:
+                                if m["left"] <= cx < m["left"] + m["width"] and m["top"] <= cy < m["top"] + m["height"]:
+                                    chosen = dict(m)
+                                    break
+                            if scope == "window":
+                                left = max(chosen["left"], r.left)
+                                top_y = max(chosen["top"], r.top)
+                                right = min(chosen["left"] + chosen["width"], r.right)
+                                bottom = min(chosen["top"] + chosen["height"], r.bottom)
+                                if right - left > 80 and bottom - top_y > 80:
+                                    chosen = {
+                                        "left": left,
+                                        "top": top_y,
+                                        "width": right - left,
+                                        "height": bottom - top_y,
+                                    }
+                    except Exception:
+                        pass
 
-        try:
-            mx, my = auto.GetCursorPos()
-            if chosen["left"] <= mx <= chosen["left"] + chosen["width"] and chosen["top"] <= my <= chosen["top"] + chosen["height"]:
-                rx = mx - chosen["left"]
-                ry = my - chosen["top"]
-                draw = ImageDraw.Draw(img)
-                draw.ellipse((rx - 9, ry - 9, rx + 9, ry + 9), outline=(255, 64, 64), width=3)
-                draw.ellipse((rx - 2, ry - 2, rx + 2, ry + 2), fill=(255, 255, 255))
-        except Exception:
-            pass
+                raw = sct.grab(chosen)
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+            try:
+                mx, my = auto.GetCursorPos()
+                if chosen["left"] <= mx <= chosen["left"] + chosen["width"] and chosen["top"] <= my <= chosen["top"] + chosen["height"]:
+                    rx = mx - chosen["left"]
+                    ry = my - chosen["top"]
+                    draw = ImageDraw.Draw(img)
+                    draw.ellipse((rx - 9, ry - 9, rx + 9, ry + 9), outline=(255, 64, 64), width=3)
+                    draw.ellipse((rx - 2, ry - 2, rx + 2, ry + 2), fill=(255, 255, 255))
+            except Exception:
+                pass
 
         max_w = 1920
-        if img.width > max_w:
+        if scope != "cursor" and img.width > max_w:
             new_h = max(1, int(round(img.height * (max_w / float(img.width)))))
             img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=84, optimize=True)
+        img.save(buf, format="JPEG", quality=86 if scope == "cursor" else 84, optimize=True)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        elements, elem_lines = _collect_interactive(top, chosen)
+        elements, elem_lines = _collect_interactive(inspect_ctrl, chosen)
         STATE.update(chosen, elements)
 
         win_names = ", ".join(f"«{w['title']}»" for w in windows[:8]) or "нет открытых окон"
         parts: list[str] = []
         if prefix_note:
             parts.append(prefix_note)
+        if bg_note:
+            parts.append(bg_note)
         parts.append(
-            f"Область снимка: {chosen['width']}x{chosen['height']}. Активное окно: «{active_title}»."
+            f"Область снимка ({scope}): {chosen['width']}x{chosen['height']}. Активное окно: «{active_title}»."
         )
         parts.append(f"Открытые окна: {win_names}.")
         if elem_lines:

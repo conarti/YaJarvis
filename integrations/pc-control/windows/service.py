@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from cookie_exporter import export_browser_cookies
 from screen_state import (
     active_window_summary,
     capture_raw_bytes,
@@ -107,8 +108,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
             if self.path == "/screen":
-                scope = "window" if payload.get("scope") == "window" else "monitor"
-                self._reply(200, capture_state(scope=scope))
+                raw_scope = str(payload.get("scope") or "monitor")
+                scope = raw_scope if raw_scope in ("monitor", "window", "cursor") else "monitor"
+                window_title = str(payload.get("window_title") or "")
+                self._reply(200, capture_state(scope=scope, window_title=window_title))
+                return
+            if self.path == "/cookies/export":
+                domain = str(payload.get("domain") or "")
+                self._reply(200, export_browser_cookies(domain_filter=domain))
                 return
             if self.path == "/quick":
                 self._reply(200, run_quick_action(payload))

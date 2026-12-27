@@ -1,0 +1,63 @@
+{
+  "id": "web-browser",
+  "name": "Веб-браузер Джарвиса",
+  "version": "1.0.0",
+  "description": "Собственный облачный браузер Джарвиса на базе playwright-cli (ARIA-снапшоты, клики по ref, вкладки, импорт кук и показ страницы на ПК).",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "assistant",
+  "icon": "search",
+  "min_core": "0.11.7",
+  "provides": ["tools"],
+  "permissions": ["tools", "network"],
+  "network_allow": ["46.36.223.184", "192.168.0.0/24", "r.jina.ai"],
+  "actions": [
+    {"id": "ping", "label": "Проверить серверный браузер"},
+    {"id": "sync-cookies", "label": "Загрузить куки в браузер"}
+  ],
+  "settings": [
+    {
+      "key": "server_host",
+      "label": "Адрес сервера браузера",
+      "type": "text",
+      "default": "46.36.223.184"
+    },
+    {
+      "key": "server_port",
+      "label": "Порт сервера браузера",
+      "type": "number",
+      "default": 8790
+    },
+    {
+      "key": "server_token",
+      "label": "Токен сервера браузера",
+      "type": "password",
+      "required": true
+    },
+    {
+      "key": "pc_host",
+      "label": "IP домашнего ПК (для показа ссылок и экспорта кук)",
+      "type": "text",
+      "default": "192.168.0.56"
+    },
+    {
+      "key": "pc_port",
+      "label": "Порт сервиса ПК",
+      "type": "number",
+      "default": 8765
+    },
+    {
+      "key": "pc_token",
+      "label": "Токен сервиса ПК",
+      "type": "password"
+    },
+    {
+      "key": "cookies_json",
+      "label": "JSON кук (экспорт Cookie-Editor или storageState)",
+      "type": "text",
+      "default": "",
+      "hint": "Можно вставить JSON-массив кук сюда и нажать «Загрузить куки в браузер», либо положить cookies.json в папку YaJarvis-PC на компьютере."
+    }
+  ]
+}

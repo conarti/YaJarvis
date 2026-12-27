@@ -451,6 +451,7 @@ impl LimitsSettings {
 }
 
 static RT_MAX_TOOL_STEPS: AtomicI64 = AtomicI64::new(64);
+static RT_LLM_TIMEOUT_S: AtomicI64 = AtomicI64::new(75);
 static RT_TOOL_TIMEOUT_S: AtomicI64 = AtomicI64::new(60);
 static RT_MEDIA_TIMEOUT_S: AtomicI64 = AtomicI64::new(120);
 static RT_SCREENCAST_MAX_S: AtomicI64 = AtomicI64::new(180);
@@ -458,6 +459,7 @@ static RT_SCREENCAST_MAX_S: AtomicI64 = AtomicI64::new(180);
 fn sync_runtime_limits(l: LimitsSettings) {
     let c = l.clamped();
     RT_MAX_TOOL_STEPS.store(c.effective_max_steps() as i64, Ordering::Relaxed);
+    RT_LLM_TIMEOUT_S.store(c.effective_llm_timeout_s() as i64, Ordering::Relaxed);
     RT_TOOL_TIMEOUT_S.store(c.effective_tool_timeout_s() as i64, Ordering::Relaxed);
     RT_MEDIA_TIMEOUT_S.store(c.effective_media_timeout_s() as i64, Ordering::Relaxed);
     RT_SCREENCAST_MAX_S.store(c.effective_screencast_max_s() as i64, Ordering::Relaxed);
@@ -465,6 +467,10 @@ fn sync_runtime_limits(l: LimitsSettings) {
 
 pub fn runtime_max_tool_steps() -> usize {
     RT_MAX_TOOL_STEPS.load(Ordering::Relaxed).clamp(5, 10_000) as usize
+}
+
+pub fn runtime_llm_timeout_s() -> u64 {
+    RT_LLM_TIMEOUT_S.load(Ordering::Relaxed).clamp(15, 3600) as u64
 }
 
 pub fn runtime_tool_timeout_s() -> u64 {
@@ -922,6 +928,7 @@ pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
 pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
+fn default_bio_wake_threshold() -> f64 { 58.0 }
 fn default_bio_filter_threshold() -> f64 { 68.0 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1085,6 +1092,8 @@ pub struct Settings {
     pub bio_enabled: bool,
     #[serde(default)]
     pub bio_filter: bool,
+    #[serde(default = "default_bio_wake_threshold")]
+    pub bio_wake_threshold: f64,
     #[serde(default = "default_bio_filter_threshold")]
     pub bio_filter_threshold: f64,
     #[serde(default = "default_true")]
@@ -1242,6 +1251,7 @@ impl Default for Settings {
             offline_home_commands: false,
             bio_enabled: false,
             bio_filter: false,
+            bio_wake_threshold: default_bio_wake_threshold(),
             bio_filter_threshold: default_bio_filter_threshold(),
             stt_strip_fillers: true,
             stt_strip_events: true,

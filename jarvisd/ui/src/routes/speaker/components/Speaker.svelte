@@ -673,13 +673,22 @@
     (value) => saveToggle("bio_filter", value, "Фильтр по образцу голоса включён", "Фильтр по образцу голоса выключен"),
     "Когда включено «Узнавать по голосу» и записан ваш образец, колонка игнорирует чужие голоса, звуки из видео и случайный шум при активации и во время длинных ответов.")}
   <div class="f" class:off={!settings.bio_enabled || !settings.bio_filter}>
-    <label for="bio-filter-thr">Порог отсечки чужих голосов и шума</label>
-    <SettingRange id="bio-filter-thr" label="Порог отсечки чужих голосов и шума" min={45} max={95} step={1}
+    <label for="bio-wake-thr">Порог голоса на слове активации</label>
+    <SettingRange id="bio-wake-thr" label="Порог голоса на слове активации" min={40} max={95} step={1}
+      value={settings.bio_wake_threshold ?? 58}
+      format={(v) => `${v}%`}
+      disabled={!settings.bio_enabled || !settings.bio_filter || pending.has("bio_wake_threshold")}
+      onchange={(v) => save("bio_wake_threshold", () => ({ bio_wake_threshold: v }), "Порог голоса на активации сохранён")} />
+    <small>Для короткого слова «Джарвис» (0,6 с) оценка сходства ниже, чем у длинной фразы. Порог 55-60% позволяет откликаться с первого раза.</small>
+  </div>
+  <div class="f" class:off={!settings.bio_enabled || !settings.bio_filter}>
+    <label for="bio-filter-thr">Порог отсечки чужих голосов и шума в разговоре</label>
+    <SettingRange id="bio-filter-thr" label="Порог отсечки чужих голосов и шума в разговоре" min={45} max={95} step={1}
       value={settings.bio_filter_threshold ?? 68}
       format={(v) => `${v}%`}
       disabled={!settings.bio_enabled || !settings.bio_filter || pending.has("bio_filter_threshold")}
       onchange={(v) => save("bio_filter_threshold", () => ({ bio_filter_threshold: v }), "Порог фильтрации голоса сохранён")} />
-    <small>Минимальное сходство с записанным образцом голоса для активации и перебивания. Выше - строже отсекает посторонние звуки, ниже - легче срабатывает издалека.</small>
+    <small>Минимальное сходство с вашим образцом голоса для реплик внутри открытого диалога и перебивания ответа.</small>
   </div>
   <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
 {/snippet}

@@ -93,6 +93,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "offline_home_commands",
         "bio_enabled",
         "bio_filter",
+        "bio_wake_threshold",
         "bio_filter_threshold",
         "stt_strip_fillers",
         "stt_strip_events",
@@ -133,6 +134,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 }
                 out[k][id] = value.clone();
             }
+        } else if k == "bio_wake_threshold" {
+            let x = v.as_f64().ok_or_else(|| invalid("Порог голоса на слове активации должен быть числом"))?;
+            if !(40.0..=95.0).contains(&x) {
+                return Err(invalid("Порог голоса на слове активации - от 40 до 95"));
+            }
+            out[k] = x.into();
         } else if k == "bio_filter_threshold" {
             let x = v.as_f64().ok_or_else(|| invalid("Порог фильтрации голоса должен быть числом"))?;
             if !(45.0..=95.0).contains(&x) {

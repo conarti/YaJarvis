@@ -360,85 +360,108 @@ def run_quick_action(payload: dict[str, Any]) -> dict[str, Any]:
     return {"result": f"Неизвестное действие «{action}»."}
 
 
-def run_ui_action(payload: dict[str, Any]) -> dict[str, Any]:
-    action = str(payload.get("action") or "").strip()
-    confirmed = bool(payload.get("confirmed"))
-    elem_id = payload.get("element_id")
-    if elem_id is not None:
-        elem_id = int(elem_id)
-    nx = payload.get("x")
-    ny = payload.get("y")
+def _clean_elem_id(raw_id: Any) -> int | None:
+    if raw_id is None:
+        return None
+    val = int(raw_id)
+    return val if val > 0 else None
 
+
+def _execute_single_ui_step(step: dict[str, Any], confirmed: bool) -> tuple[str | None, str]:
+    action = str(step.get("action") or "").strip()
+    elem_id = _clean_elem_id(step.get("element_id"))
+    nx = step.get("x")
+    ny = step.get("y")
+    has_coords = nx is not None and ny is not None
+
+    if action in ("click", "double_click", "right_click", "move"):
+        px, py, label = STATE.resolve_point(elem_id, nx, ny)
+        lower_label = label.lower()
+        if not confirmed and any(word in lower_label for word in DANGEROUS_LABELS):
+            return (
+                f"Требуется подтверждение: элемент {label} выглядит как потенциально опасное действие. Спроси устное согласие пользователя и повтори вызов с confirmed=true.",
+                "",
+            )
+        if action == "move":
+            auto.MoveTo(px, py, moveSpeed=2)
+            return None, f"Переместил курсор на {label}."
+        if action == "click":
+            auto.Click(px, py, waitTime=0.08)
+            return None, f"Кликнул по {label}."
+        if action == "double_click":
+            auto.DoubleClick(px, py, waitTime=0.08)
+            return None, f"Двойной клик по {label}."
+        auto.RightClick(px, py, waitTime=0.08)
+        return None, f"Правый клик по {label}."
+
+    if action == "drag":
+        px1, py1, l1 = STATE.resolve_point(elem_id, nx, ny)
+        px2, py2, l2 = STATE.resolve_point(None, step.get("to_x"), step.get("to_y"))
+        auto.DragDrop(px1, py1, px2, py2, moveSpeed=1.5, waitTime=0.1)
+        return None, f"Перетащил из {l1} в {l2}."
+
+    if action == "scroll":
+        if elem_id is not None or has_coords:
+            px, py, _ = STATE.resolve_point(elem_id, nx, ny)
+            auto.MoveTo(px, py, moveSpeed=3)
+        delta = int(step.get("scroll_delta") or 5)
+        steps_n = max(1, min(25, abs(delta)))
+        if delta >= 0:
+            auto.WheelDown(wheelTimes=steps_n, waitTime=0.05)
+            return None, f"Прокрутил вниз ({steps_n})."
+        auto.WheelUp(wheelTimes=steps_n, waitTime=0.05)
+        return None, f"Прокрутил вверх ({steps_n})."
+
+    if action == "type_text":
+        text = str(step.get("text") or "")
+        if not text:
+            raise ValueError("Пустой текст для ввода.")
+        if elem_id is not None or has_coords:
+            px, py, _ = STATE.resolve_point(elem_id, nx, ny)
+            auto.Click(px, py, waitTime=0.08)
+        escaped = _escape_sendkeys_text(text)
+        auto.SendKeys(escaped, interval=0.008, waitTime=0.05)
+        if step.get("press_enter"):
+            auto.SendKeys("{Enter}", waitTime=0.05)
+        return None, f"Ввёл текст ({len(text)} симв.)."
+
+    if action == "press_key":
+        chord = str(step.get("key") or "").strip()
+        seq = _format_chord(chord)
+        auto.SendKeys(seq, waitTime=0.05)
+        return None, f"Нажал клавишу {chord}."
+
+    if action == "wait":
+        sec = float(step.get("wait_sec") or 1.5)
+        sec = max(0.2, min(15.0, sec))
+        time.sleep(sec)
+        return None, f"Подождал {sec:g} сек."
+
+    raise ValueError(f"Неизвестное UI-действие «{action}».")
+
+
+def run_ui_action(payload: dict[str, Any]) -> dict[str, Any]:
+    confirmed = bool(payload.get("confirmed"))
+    raw_steps = payload.get("steps")
+    step_list: list[dict[str, Any]] = (
+        [s for s in raw_steps if isinstance(s, dict)][:8]
+        if isinstance(raw_steps, list) and raw_steps
+        else [payload]
+    )
+
+    notes: list[str] = []
     with auto.UIAutomationInitializerInThread():
         _check_failsafe()
+        for step in step_list:
+            _check_failsafe()
+            blocked, note = _execute_single_ui_step(step, confirmed)
+            if blocked:
+                return {"result": blocked}
+            if note:
+                notes.append(note)
 
-        note = ""
-        if action in ("click", "double_click", "right_click", "move"):
-            px, py, label = STATE.resolve_point(elem_id, nx, ny)
-            lower_label = label.lower()
-            if not confirmed and any(word in lower_label for word in DANGEROUS_LABELS):
-                return {
-                    "result": f"Требуется подтверждение: элемент {label} выглядит как потенциально опасное действие. Спроси устное согласие пользователя и повтори вызов с confirmed=true."
-                }
-            if action == "move":
-                auto.MoveTo(px, py, moveSpeed=2)
-                note = f"Переместил курсор на {label}."
-            elif action == "click":
-                auto.Click(px, py, waitTime=0.1)
-                note = f"Кликнул по {label}."
-            elif action == "double_click":
-                auto.DoubleClick(px, py, waitTime=0.1)
-                note = f"Двойной клик по {label}."
-            elif action == "right_click":
-                auto.RightClick(px, py, waitTime=0.1)
-                note = f"Правый клик по {label}."
-
-        elif action == "drag":
-            px1, py1, l1 = STATE.resolve_point(elem_id, nx, ny)
-            px2, py2, l2 = STATE.resolve_point(None, payload.get("to_x"), payload.get("to_y"))
-            auto.DragDrop(px1, py1, px2, py2, moveSpeed=1.5, waitTime=0.1)
-            note = f"Перетащил из {l1} в {l2}."
-
-        elif action == "scroll":
-            if elem_id is not None or (nx is not None and ny is not None):
-                px, py, _ = STATE.resolve_point(elem_id, nx, ny)
-                auto.MoveTo(px, py, moveSpeed=3)
-            delta = int(payload.get("scroll_delta") or 5)
-            steps = max(1, min(25, abs(delta)))
-            if delta >= 0:
-                auto.WheelDown(wheelTimes=steps, waitTime=0.05)
-                note = f"Прокрутил вниз ({steps})."
-            else:
-                auto.WheelUp(wheelTimes=steps, waitTime=0.05)
-                note = f"Прокрутил вверх ({steps})."
-
-        elif action == "type_text":
-            text = str(payload.get("text") or "")
-            if not text:
-                raise ValueError("Пустой текст для ввода.")
-            if elem_id is not None or (nx is not None and ny is not None):
-                px, py, _ = STATE.resolve_point(elem_id, nx, ny)
-                auto.Click(px, py, waitTime=0.1)
-            escaped = _escape_sendkeys_text(text)
-            auto.SendKeys(escaped, interval=0.008, waitTime=0.05)
-            if payload.get("press_enter"):
-                auto.SendKeys("{Enter}", waitTime=0.05)
-            note = f"Ввёл текст ({len(text)} симв.)."
-
-        elif action == "press_key":
-            chord = str(payload.get("key") or "").strip()
-            seq = _format_chord(chord)
-            auto.SendKeys(seq, waitTime=0.05)
-            note = f"Нажал клавишу {chord}."
-
-        elif action == "wait":
-            sec = float(payload.get("wait_sec") or 1.5)
-            sec = max(0.3, min(15.0, sec))
-            time.sleep(sec)
-            note = f"Подождал {sec:g} сек."
-
-        else:
-            raise ValueError(f"Неизвестное UI-действие «{action}».")
-
-    time.sleep(0.3)
-    return capture_state(scope="monitor", prefix_note=note)
+    time.sleep(0.25)
+    scope = str(payload.get("scope") or "monitor")
+    if scope not in ("monitor", "window", "cursor"):
+        scope = "monitor"
+    return capture_state(scope=scope, prefix_note=" ".join(notes))

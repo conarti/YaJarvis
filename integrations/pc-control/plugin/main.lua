@@ -92,21 +92,27 @@ return {
   tools = {
     {
       name = "inspect_pc_screen",
-      description = "Делает свежий снимок экрана Windows-ПК и возвращает изображение вместе со списком открытых окон и пронумерованными элементами активного окна ([1], [2], ...) и их координатами 0..1000. Вызывай при вопросах по экрану компьютера, подсказках по играм и программам, а также перед кликами по незнакомому интерфейсу.",
+      description = "Делает свежий снимок экрана Windows-ПК и возвращает изображение вместе со списком открытых окон и пронумерованными элементами активного окна ([1], [2], ...) и их координатами 0..1000. Для чтения предмета/камня/тултипа под курсором мыши в игре используй scope=\"cursor\" (быстрый чёткий кроп 1:1 вокруг курсора). Для осмотра неактивного окна без выхода из игры укажи window_title. Для чтения любых сайтов, гайдов и трейда используй серверный инструмент web_browser вместо переключения окон на ПК.",
       parameters = {
         type = "object",
         properties = {
           scope = {
             type = "string",
-            enum = {"monitor", "window"},
-            description = "monitor - весь монитор активного окна (по умолчанию), window - только активное окно"
+            enum = {"monitor", "window", "cursor"},
+            description = "monitor - весь монитор (по умолчанию), window - только активное окно, cursor - быстрый детальный квадрат 960x960 1:1 вокруг курсора мыши (лучший выбор для тултипов в играх)"
+          },
+          window_title = {
+            type = "string",
+            description = "Опционально: часть заголовка фонового окна на ПК, чтобы снять его через PrintWindow без переключения фокуса из активной игры"
           }
         }
       },
       handler = function(args, ctx)
         if not allowed(ctx) then return "Доступ из других плагинов запрещён." end
-        local scope = type(args) == "table" and args.scope == "window" and "window" or "monitor"
-        local raw, err = call_pc("POST", "/screen", { scope = scope }, 12000, true)
+        local raw_scope = type(args) == "table" and type(args.scope) == "string" and args.scope or "monitor"
+        local scope = (raw_scope == "window" or raw_scope == "cursor") and raw_scope or "monitor"
+        local window_title = type(args) == "table" and type(args.window_title) == "string" and args.window_title or ""
+        local raw, err = call_pc("POST", "/screen", { scope = scope, window_title = window_title }, 12000, true)
         if err then return err end
         return raw
       end
@@ -177,7 +183,7 @@ return {
     },
     {
       name = "pc_ui_action",
-      description = "Выполняет действие мыши или клавиатуры в интерфейсе Windows (click, double_click, right_click, move, drag, scroll, type_text, press_key, wait) и сразу возвращает обновлённый снимок экрана и дерево элементов. Для клика передай element_id из последнего inspect_pc_screen либо координаты x и y (0..1000 по снимку). Деструктивные клики (удаление, оплата, сброс, отправка заказа) вызывай с confirmed=true только после устного подтверждения пользователя.",
+      description = "Выполняет одно действие или цепочку steps мыши/клавиатуры в интерфейсе Windows (click, double_click, right_click, move, drag, scroll, type_text, press_key, wait) и возвращает обновлённый снимок экрана. Если кликаешь по координатам x и y (0..1000), НЕ передавай element_id (или передай 0). Деструктивные клики (удаление, оплата, сброс, отправка заказа) вызывай с confirmed=true только после устного подтверждения пользователя.",
       parameters = {
         type = "object",
         properties = {
@@ -229,6 +235,24 @@ return {
           confirmed = {
             type = "boolean",
             description = "Передавай true ТОЛЬКО после устного согласия пользователя на опасное действие."
+          },
+          steps = {
+            type = "array",
+            description = "Опционально: пакет до 8 последовательных действий за один вызов (каждый элемент - объект с полями action, element_id, x, y, text, press_enter, key, wait_sec)",
+            items = {
+              type = "object",
+              properties = {
+                action = { type = "string" },
+                element_id = { type = "integer" },
+                x = { type = "number" },
+                y = { type = "number" },
+                text = { type = "string" },
+                press_enter = { type = "boolean" },
+                key = { type = "string" },
+                scroll_delta = { type = "integer" },
+                wait_sec = { type = "number" }
+              }
+            }
           }
         },
         required = {"action"}

@@ -499,8 +499,9 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let session = s.clone();
     drop(s);
     let t0 = Instant::now();
+    let brain_limit_s = crate::settings::runtime_llm_timeout_s().max(55);
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", raw_task.chars().count());
-    let r = match tokio::time::timeout(Duration::from_secs(55), brain(full_task)).await {
+    let r = match tokio::time::timeout(Duration::from_secs(brain_limit_s), brain(full_task)).await {
         Ok(Ok(reply)) => {
             if session.dialog.stop_requested() {
                 return Ok(Value::String(String::new()));
@@ -519,7 +520,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
             Ok(Value::String(reply_text))
         }
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("бэкенд не ответил за 55 с".into()),
+        Err(_) => Err(format!("бэкенд не ответил за {brain_limit_s} с")),
     };
     match &r {
         Ok(_) => log::info!("бэкенд ответил за {:.2} с", t0.elapsed().as_secs_f64()),
@@ -676,11 +677,13 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
     let mut executed: Vec<String> = Vec::new();
     let mut music_turn = crate::music::MusicTurnTracker::default();
     let max_steps = crate::settings::runtime_max_tool_steps();
+    let llm_budget_s = crate::settings::runtime_llm_timeout_s().max(60);
+    let total_budget = Duration::from_secs(llm_budget_s.max(240));
     for _ in 0..max_steps {
         let step_timeout = if executed.is_empty() {
-            Duration::from_secs(60)
+            Duration::from_secs(llm_budget_s.min(120))
         } else {
-            let rem = Duration::from_secs(240).saturating_sub(started.elapsed());
+            let rem = total_budget.saturating_sub(started.elapsed());
             if rem < Duration::from_secs(3) {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {
                     log::warn!(
@@ -690,7 +693,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                     return Ok(reply);
                 }
             }
-            rem.min(Duration::from_secs(45))
+            rem.min(Duration::from_secs(llm_budget_s.clamp(45, 120)))
         };
         let n = match host.provider("chatgpt") {
             Ok(n) => n,
