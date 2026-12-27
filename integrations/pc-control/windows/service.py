@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cookie_exporter import export_browser_cookies
+from pc_browser import handle_pc_browser, handle_pc_import_cookies
 from screen_state import (
     active_window_summary,
     capture_raw_bytes,
@@ -75,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or "0")
         if length <= 0:
             return {}
-        if length > 65536:
+        if length > 8 * 1024 * 1024:
             raise ValueError("Слишком большой запрос.")
         raw = self.rfile.read(length)
         data = json.loads(raw.decode("utf-8"))
@@ -116,6 +117,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/cookies/export":
                 domain = str(payload.get("domain") or "")
                 self._reply(200, export_browser_cookies(domain_filter=domain))
+                return
+            if self.path == "/browser":
+                self._reply(200, handle_pc_browser(payload))
+                return
+            if self.path == "/browser/cookies":
+                self._reply(200, handle_pc_import_cookies(payload))
                 return
             if self.path == "/quick":
                 self._reply(200, run_quick_action(payload))
