@@ -273,9 +273,8 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         other => other.to_string(),
     };
     let limit = match name.as_str() {
-        "play_music" => 35,
-        "ask_gemini_agent" => 100,
-        _ => 15,
+        "telegram_send_image" | "telegram_send_pc_capture" | "ask_gemini_agent" | "play_music" => crate::settings::runtime_media_timeout_s(),
+        _ => crate::settings::runtime_tool_timeout_s(),
     };
     s.dialog.note_tool_call();
     s.dialog.working(1);
@@ -291,6 +290,7 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
             }
         },
     };
+    let (result, _) = crate::gemini::split_tool_media(&result);
     s.dialog.working(-1);
     log::info!("{plugin}: инструмент {name} → {}", crate::plugins::clip(&result, 160));
     Ok(json!({"result": result}))

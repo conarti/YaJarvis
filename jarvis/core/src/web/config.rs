@@ -81,6 +81,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "train_limit_mb",
         "night",
         "modes",
+        "limits",
         "radio",
         "standalone_no_alice",
         "native_timers",
@@ -225,6 +226,26 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             if !updated {
                 return Err(invalid("Нет настроек подсветки для изменения"));
             }
+        } else if k == "limits" {
+            let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект limits"))?;
+            if !out[k].is_object() {
+                out[k] = serde_json::to_value(crate::settings::LimitsSettings::default())?;
+            }
+            for (lk, lv) in obj {
+                match lk.as_str() {
+                    "limit_tool_steps" | "limit_llm_timeout" | "limit_tool_timeout" | "limit_media_timeout"
+                    | "limit_tool_images" | "limit_screencast" | "limit_echo_tail" | "limit_min_speech" => {
+                        let b = lv.as_bool().ok_or_else(|| invalid(format!("limits.{lk} должен быть true/false")))?;
+                        out[k][lk] = b.into();
+                    }
+                    "max_tool_steps" | "llm_timeout_s" | "tool_timeout_s" | "media_timeout_s"
+                    | "keep_tool_images" | "screencast_max_s" | "echo_tail_ms" | "min_speech_ms" => {
+                        let n = lv.as_i64().ok_or_else(|| invalid(format!("limits.{lk} должен быть целым числом")))?;
+                        out[k][lk] = n.into();
+                    }
+                    _ => return Err(invalid(format!("Неизвестный параметр limits.{lk}"))),
+                }
+            }
         } else {
             out[k] = v.clone();
         }
@@ -258,6 +279,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.music_volume = next.music_volume.clamp(10, 100);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
+    next.limits = next.limits.clamped();
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.gemini_voice_likes.len() > 100 {

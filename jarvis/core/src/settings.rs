@@ -240,6 +240,161 @@ impl StationModes {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsSettings {
+    #[serde(default = "default_true")]
+    pub limit_tool_steps: bool,
+    pub max_tool_steps: i64,
+    #[serde(default = "default_true")]
+    pub limit_llm_timeout: bool,
+    pub llm_timeout_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_tool_timeout: bool,
+    pub tool_timeout_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_media_timeout: bool,
+    pub media_timeout_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_tool_images: bool,
+    pub keep_tool_images: i64,
+    #[serde(default = "default_true")]
+    pub limit_screencast: bool,
+    pub screencast_max_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_echo_tail: bool,
+    pub echo_tail_ms: i64,
+    #[serde(default = "default_true")]
+    pub limit_min_speech: bool,
+    pub min_speech_ms: i64,
+}
+
+impl Default for LimitsSettings {
+    fn default() -> Self {
+        Self {
+            limit_tool_steps: true,
+            max_tool_steps: 64,
+            limit_llm_timeout: true,
+            llm_timeout_s: 75,
+            limit_tool_timeout: true,
+            tool_timeout_s: 60,
+            limit_media_timeout: true,
+            media_timeout_s: 120,
+            limit_tool_images: true,
+            keep_tool_images: 3,
+            limit_screencast: true,
+            screencast_max_s: 180,
+            limit_echo_tail: true,
+            echo_tail_ms: 220,
+            limit_min_speech: true,
+            min_speech_ms: 100,
+        }
+    }
+}
+
+impl LimitsSettings {
+    pub fn clamped(mut self) -> Self {
+        self.max_tool_steps = self.max_tool_steps.clamp(5, 200);
+        self.llm_timeout_s = self.llm_timeout_s.clamp(15, 300);
+        self.tool_timeout_s = self.tool_timeout_s.clamp(10, 300);
+        self.media_timeout_s = self.media_timeout_s.clamp(30, 600);
+        self.keep_tool_images = self.keep_tool_images.clamp(1, 15);
+        self.screencast_max_s = self.screencast_max_s.clamp(10, 300);
+        self.echo_tail_ms = self.echo_tail_ms.clamp(0, 1200);
+        self.min_speech_ms = self.min_speech_ms.clamp(40, 400);
+        self
+    }
+
+    pub fn effective_max_steps(self) -> usize {
+        if self.limit_tool_steps {
+            self.max_tool_steps.clamp(5, 200) as usize
+        } else {
+            10_000
+        }
+    }
+
+    pub fn effective_llm_timeout_s(self) -> u64 {
+        if self.limit_llm_timeout {
+            self.llm_timeout_s.clamp(15, 300) as u64
+        } else {
+            3600
+        }
+    }
+
+    pub fn effective_tool_timeout_s(self) -> u64 {
+        if self.limit_tool_timeout {
+            self.tool_timeout_s.clamp(10, 300) as u64
+        } else {
+            3600
+        }
+    }
+
+    pub fn effective_media_timeout_s(self) -> u64 {
+        if self.limit_media_timeout {
+            self.media_timeout_s.clamp(30, 600) as u64
+        } else {
+            3600
+        }
+    }
+
+    pub fn effective_keep_images(self) -> Option<usize> {
+        self.limit_tool_images.then(|| self.keep_tool_images.clamp(1, 15) as usize)
+    }
+
+    pub fn effective_screencast_max_s(self) -> u64 {
+        if self.limit_screencast {
+            self.screencast_max_s.clamp(10, 300) as u64
+        } else {
+            3600
+        }
+    }
+
+    pub fn effective_echo_tail_ms(self) -> u64 {
+        if self.limit_echo_tail {
+            self.echo_tail_ms.clamp(0, 1200) as u64
+        } else {
+            0
+        }
+    }
+
+    pub fn effective_min_voiced_frames(self) -> usize {
+        if self.limit_min_speech {
+            ((self.min_speech_ms.clamp(40, 400) + 10) / 20).clamp(2, 20) as usize
+        } else {
+            1
+        }
+    }
+}
+
+static RT_MAX_TOOL_STEPS: AtomicI64 = AtomicI64::new(64);
+static RT_TOOL_TIMEOUT_S: AtomicI64 = AtomicI64::new(60);
+static RT_MEDIA_TIMEOUT_S: AtomicI64 = AtomicI64::new(120);
+static RT_SCREENCAST_MAX_S: AtomicI64 = AtomicI64::new(180);
+
+fn sync_runtime_limits(l: LimitsSettings) {
+    let c = l.clamped();
+    RT_MAX_TOOL_STEPS.store(c.effective_max_steps() as i64, Ordering::Relaxed);
+    RT_TOOL_TIMEOUT_S.store(c.effective_tool_timeout_s() as i64, Ordering::Relaxed);
+    RT_MEDIA_TIMEOUT_S.store(c.effective_media_timeout_s() as i64, Ordering::Relaxed);
+    RT_SCREENCAST_MAX_S.store(c.effective_screencast_max_s() as i64, Ordering::Relaxed);
+}
+
+pub fn runtime_max_tool_steps() -> usize {
+    RT_MAX_TOOL_STEPS.load(Ordering::Relaxed).clamp(5, 10_000) as usize
+}
+
+pub fn runtime_tool_timeout_s() -> u64 {
+    RT_TOOL_TIMEOUT_S.load(Ordering::Relaxed).clamp(10, 3600) as u64
+}
+
+pub fn runtime_media_timeout_s() -> u64 {
+    RT_MEDIA_TIMEOUT_S.load(Ordering::Relaxed).clamp(30, 3600) as u64
+}
+
+pub fn runtime_screencast_max_s() -> u64 {
+    RT_SCREENCAST_MAX_S.load(Ordering::Relaxed).clamp(10, 3600) as u64
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NightSettings {
@@ -858,6 +1013,8 @@ pub struct Settings {
     pub radio_off: bool,
     pub night: NightSettings,
     pub modes: StationModes,
+    #[serde(default)]
+    pub limits: LimitsSettings,
 
     pub train_mode: bool,
     #[serde(default)]
@@ -1002,6 +1159,7 @@ impl Default for Settings {
             radio_off: false,
             night: NightSettings::default(),
             modes: StationModes::default(),
+            limits: LimitsSettings::default(),
             train_mode: false,
             train_voice_review: false,
             train_limit_mb: 2,
@@ -1334,6 +1492,7 @@ struct Hot {
     train_mode: AtomicBool,
     train_voice_review: AtomicBool,
     train_limit_mb: AtomicI64,
+    echo_tail_ms: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
 }
@@ -1344,6 +1503,7 @@ impl Hot {
     }
 
     fn new(s: &Settings) -> Self {
+        sync_runtime_limits(s.limits);
         Self {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
@@ -1356,12 +1516,14 @@ impl Hot {
             train_mode: AtomicBool::new(s.train_mode),
             train_voice_review: AtomicBool::new(s.train_voice_review),
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
+            echo_tail_ms: AtomicI64::new(s.limits.clamped().effective_echo_tail_ms() as i64),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
         }
     }
 
     fn sync(&self, s: &Settings) {
+        sync_runtime_limits(s.limits);
         self.wake_enabled.store(s.wake_enabled, Ordering::Relaxed);
         self.wake_interrupt.store(s.wake_interrupt, Ordering::Relaxed);
         self.voice_barge_in.store(s.voice_barge_in, Ordering::Relaxed);
@@ -1373,6 +1535,7 @@ impl Hot {
         self.train_mode.store(s.train_mode, Ordering::Relaxed);
         self.train_voice_review.store(s.train_voice_review, Ordering::Relaxed);
         self.train_limit_mb.store(s.train_limit_mb, Ordering::Relaxed);
+        self.echo_tail_ms.store(s.limits.clamped().effective_echo_tail_ms() as i64, Ordering::Relaxed);
         *self.tz.write().unwrap() = Self::parse_tz(&s.timezone);
     }
 }
@@ -1430,6 +1593,7 @@ impl Store {
     pub fn train_mode(&self) -> bool { self.hot.train_mode.load(Ordering::Relaxed) }
     pub fn train_voice_review(&self) -> bool { self.hot.train_voice_review.load(Ordering::Relaxed) }
     pub fn train_limit_mb(&self) -> i64 { self.hot.train_limit_mb.load(Ordering::Relaxed) }
+    pub fn echo_tail_ms(&self) -> u64 { self.hot.echo_tail_ms.load(Ordering::Relaxed).clamp(0, 1200) as u64 }
     pub fn timezone(&self) -> jiff::tz::TimeZone { self.hot.tz.read().unwrap().clone() }
     pub fn now(&self) -> jiff::Zoned { jiff::Timestamp::now().to_zoned(self.timezone()) }
     pub fn is_night(&self) -> bool {

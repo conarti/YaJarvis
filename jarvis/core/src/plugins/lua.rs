@@ -96,14 +96,14 @@ impl Vm {
             StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8,
             LuaOptions::default(),
         )?;
-        lua.set_memory_limit(12 * 1024 * 1024)?;
+        lua.set_memory_limit(32 * 1024 * 1024)?;
         // Нет загрузки файлов/байткода, package, os, io, debug и корутин, обходящих hook.
         for name in ["dofile", "loadfile", "load", "collectgarbage"] {
             lua.globals().set(name, mlua::Value::Nil)?;
         }
-        let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(2)));
+        let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(10)));
         let until = deadline.clone();
-        let wall = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(20)));
+        let wall = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(65)));
         let wall_hook = wall.clone();
         let stop_hook = stopped.clone();
         lua.set_hook(
@@ -297,11 +297,11 @@ impl Vm {
         ))
     }
     fn budget_for(&self, wall_secs: u64) {
-        *self.deadline.lock().unwrap() = Instant::now() + Duration::from_secs(2);
+        *self.deadline.lock().unwrap() = Instant::now() + Duration::from_secs(10);
         *self.wall.lock().unwrap() = Instant::now() + Duration::from_secs(wall_secs);
     }
     fn budget(&self) {
-        self.budget_for(20);
+        self.budget_for(crate::settings::runtime_tool_timeout_s().saturating_add(5));
     }
     fn tick(&self) {
         for (id, function) in api::due(&self.timers) {

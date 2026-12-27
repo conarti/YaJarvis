@@ -185,7 +185,10 @@ fn resolve_http_client(
         builder = builder.proxy(
             reqwest::Proxy::all(format!("socks5h://{socks}"))
                 .map_err(fail)?
-                .basic_auth(user, pass),
+                .basic_auth(user, pass)
+                .no_proxy(reqwest::NoProxy::from_string(
+                    "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,::1,fc00::/7,fe80::/10,localhost,.local",
+                )),
         );
     } else if is_service && (route.get("socks").is_some() || route.get("user").is_some() || route.get("pass").is_some()) {
         return Err(fail("неверный SOCKS VPN"));
@@ -341,10 +344,11 @@ pub fn install(
             if !permitted(&url,&allowed){return Err(fail("домен не разрешён в network_allow"));}
             let options=options.map(|t|lua.from_value::<Value>(mlua::Value::Table(t))).transpose()?.unwrap_or(json!({}));
             let method=options["method"].as_str().unwrap_or("GET");let method=reqwest::Method::from_bytes(method.as_bytes()).map_err(|_|fail("неверный HTTP метод"))?;
+            let max_fetch_ms = crate::settings::runtime_tool_timeout_s().saturating_mul(1000).max(25_000);
             let req_timeout = options
                 .get("timeout_ms")
                 .and_then(Value::as_u64)
-                .map(|ms| Duration::from_millis(ms.clamp(1000, 25_000)));
+                .map(|ms| Duration::from_millis(ms.clamp(500, max_fetch_ms)));
             let body_opt=options.get("body").filter(|v|!v.is_null());
             let body_b64_opt=options.get("body_base64").filter(|v|!v.is_null());
             let multipart_opt=options.get("multipart").filter(|v|!v.is_null());
@@ -394,9 +398,9 @@ pub fn install(
                             url=next;continue;
                         }
                         let status=response.status().as_u16();let mut bytes=Vec::new();
-                        let limit=if resp_enc=="base64" || is_service {4*1024*1024}else{1024*1024};
+                        let limit=if resp_enc=="base64" || is_service {16*1024*1024}else{8*1024*1024};
                         while let Some(chunk)=response.chunk().await.map_err(|e|(fail(crate::net::short(&e)),true))? {
-                            if bytes.len()+chunk.len()>limit{return Err((fail(if limit>1024*1024{"HTTP ответ больше 4 МБ"}else{"HTTP ответ больше 1 МБ"}),false));}bytes.extend_from_slice(&chunk);
+                            if bytes.len()+chunk.len()>limit{return Err((fail(if limit>8*1024*1024{"HTTP ответ больше 16 МБ"}else{"HTTP ответ больше 8 МБ"}),false));}bytes.extend_from_slice(&chunk);
                         }
                         if resp_enc=="base64" {
                             return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body_base64":B64.encode(&bytes)}));

@@ -165,7 +165,7 @@ impl Native {
                 .request(
                     "tool",
                     json!({"name": name, "arguments": arguments}),
-                    Duration::from_secs(15),
+                    Duration::from_secs(crate::settings::runtime_tool_timeout_s()),
                 )
                 .await
             {

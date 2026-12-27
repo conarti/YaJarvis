@@ -49,6 +49,15 @@ export const settingsIndex = [
   ["Общее усиление микрофона", "/speaker#wake", "плохо слышит"],
   ["Усиление микрофона для ИИ", "/speaker#wake", ""],
   ["Защита от ложных срабатываний", "/speaker#wake", "телевизор"],
+  ["Ограничивать число шагов", "/speaker#limits", "лимит без ограничений цепочка"],
+  ["Максимум шагов за запрос", "/speaker#limits", "лимит шагов инструменты действия"],
+  ["Таймаут ответа на шаге", "/speaker#limits", "ожидание время запроса"],
+  ["Таймаут обычного инструмента", "/speaker#limits", "плагины время выполнения"],
+  ["Таймаут медиа и скринкастов", "/speaker#limits", "видео картинки телеграм"],
+  ["Снимков экрана в контексте", "/speaker#limits", "скриншоты память пк"],
+  ["Максимум записи скринкаста ПК", "/speaker#limits", "длительность видео экран"],
+  ["Пауза микрофона после ответа", "/speaker#limits", "эхо динамик реверберация"],
+  ["Фильтр коротких звуков", "/speaker#limits", "щелчки клики помехи шум"],
   ["Город", "/speaker#system", "местоположение погода"],
   ["Часовой пояс", "/speaker#system", "время"],
   ["Язык общения", "/speaker#system", "русский английский"],
@@ -85,7 +94,7 @@ export const settingsIndex = [
 
 const sectionNames = {
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
-  "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
+  "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#limits": "Лимиты", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",
   "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "@": "Ассистент",
 };

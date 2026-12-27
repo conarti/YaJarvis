@@ -712,7 +712,7 @@ impl Voice {
         const SAMPLES_PER_TICK: usize = crate::audio::MIC_RATE as usize * TICK_MS as usize / 1000;
         let max_samples_per_tick = max_samples_per_tick(&self.id, SAMPLES_PER_TICK);
         let mut started = already_started.unwrap_or(false);
-        let mut tasks = tokio::task::JoinSet::<(String, String, String, Value)>::new();
+        let mut tasks = tokio::task::JoinSet::<(String, String, String, Value, Option<(String, String)>)>::new();
         let music_loading = Arc::new(AtomicUsize::new(0));
         let _music_guard = MusicLoadGuard { tools: tools.clone(), pending: music_loading.clone(), who: self.id.clone() };
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
@@ -734,6 +734,7 @@ impl Voice {
         // несколько инструментов сразу (настроение + музыка), отдельные ответы дают два одинаковых
         // ответа подряд — поэтому отдаём их одним сообщением, когда закончатся все.
         let mut gemini_responses: Vec<Value> = Vec::new();
+        let mut gemini_media: Vec<(String, String)> = Vec::new();
         let mut diag = SessionDiag::new(
             &self.id,
             initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -747,7 +748,7 @@ impl Voice {
                 biased;
                 result = tasks.join_next(), if !tasks.is_empty() => {
                     self.dialog.working(-1);
-                    let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
+                    let (name, args, outcome, value, media) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
                         Err(e) if e.is_cancelled() => continue,
                         Err(e) => return Err(e.to_string()),
@@ -792,11 +793,17 @@ impl Voice {
                         }
                     }
                     if self.id == "gemini" {
+                        if let Some(img) = media {
+                            gemini_media.push(img);
+                        }
                         if let Some(items) = value.pointer("/toolResponse/functionResponses").and_then(Value::as_array) {
                             gemini_responses.extend(items.iter().cloned());
                         }
                         if !tasks.is_empty() {
                             continue;
+                        }
+                        for (mime, data) in std::mem::take(&mut gemini_media) {
+                            send(&mut socket, json!({"realtimeInput": {"video": {"mimeType": mime, "data": data}}})).await?;
                         }
                         value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
                     }
@@ -1053,7 +1060,7 @@ impl Voice {
                     }
                     if kind == "response.function_call_arguments.done" {
                         if self.id == "elevenlabs" {
-                            if pending_calls.len() >= 32 {
+                            if pending_calls.len() >= 128 {
                                 return Err("Слишком много вызовов инструментов".into());
                             }
                             if !pending_calls.iter().any(|c| c["call_id"] == event["call_id"]) {
@@ -1068,7 +1075,7 @@ impl Voice {
                     }
                     calls.extend(event.pointer("/toolCall/functionCalls").and_then(Value::as_array).cloned().unwrap_or_default());
                     for call in calls {
-                        if tasks.len() >= 16 {
+                        if tasks.len() >= 128 {
                             return Err("Слишком много вызовов инструментов".into());
                         }
                         let call_id = call[if self.id == "gemini" { "id" } else { "call_id" }].as_str().unwrap_or("").to_string();
@@ -1078,7 +1085,7 @@ impl Voice {
                         if !seen.insert(call_id.clone()) {
                             continue;
                         }
-                        if seen.len() > 1024 {
+                        if seen.len() > 4096 {
                             return Err("Слишком много инструментов в разговоре".into());
                         }
                         let Some(tools) = tools.clone() else { continue };
@@ -1096,7 +1103,10 @@ impl Voice {
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
-                            let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
+                            let limit = match name.as_str() {
+                                "telegram_send_image" | "telegram_send_pc_capture" | "ask_gemini_agent" | "play_music" => crate::settings::runtime_media_timeout_s(),
+                                _ => crate::settings::runtime_tool_timeout_s(),
+                            };
                             let music = declared && name == "play_music";
                             if music {
                                 music_loading.fetch_add(1, Ordering::SeqCst);
@@ -1147,12 +1157,13 @@ impl Voice {
                             if music {
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
                             }
+                            let (result, media) = crate::gemini::split_tool_media(&result);
                             log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
                             let payload = match id.as_str() {
                                 "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
                                 _ => tool_output(&id, &call["call_id"], &result),
                             };
-                            (name, arguments, result, payload)
+                            (name, arguments, result, payload, media)
                         });
                         handles.insert(call_id, handle);
                     }

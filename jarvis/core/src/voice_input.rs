@@ -87,7 +87,6 @@ impl Default for DoubleTalkDetector {
 impl DoubleTalkDetector {
     pub(super) const KEEP: usize = RATE * 240 / 1000;
 
-    #[cfg(test)]
     pub(super) fn is_triggered(&self) -> bool {
         self.triggered
     }
@@ -119,13 +118,14 @@ impl DoubleTalkDetector {
             self.recent.extend_from_slice(chunk);
 
             let level = rms(chunk);
+            let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
             let mut threshold = if human {
                 (self.floor * 2.5).max(75.0)
             } else {
                 (self.floor * 3.2).max(115.0)
             };
-            if stats.echo_active && !stats.converged {
-                threshold = threshold.max(280.0);
+            if low_erle {
+                threshold = threshold.max(if human { 220.0 } else { 360.0 });
             }
             let active = level > threshold;
             let pulse = active && voiced(&self.recent);
@@ -154,10 +154,14 @@ impl DoubleTalkDetector {
         }
         let ms = RATE / 1000;
         let clean_rms = rms(clean);
+        let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
         let strong_unvoiced = (!stats.echo_active || (stats.converged && stats.erle_db >= 10.0))
             && sound >= 100 * ms
             && clean_rms >= (self.floor * 7.0).max(450.0);
-        let confirmed = if human {
+        let confirmed = if low_erle {
+            (human && voice >= 50 * ms && sound >= 80 * ms && clean_rms >= (self.floor * 4.0).max(240.0))
+                || (voice >= 90 * ms && sound >= 120 * ms && clean_rms >= (self.floor * 6.5).max(460.0))
+        } else if human {
             (voice >= 40 * ms && sound >= 60 * ms)
                 || (voice >= 30 * ms && sound >= 80 * ms)
                 || strong_unvoiced

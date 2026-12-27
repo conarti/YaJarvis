@@ -139,6 +139,42 @@ pub(crate) fn is_catalog_voice(voice: &str) -> bool {
     voice.contains('-')
 }
 
+const MAX_TOOL_IMAGE_B64: usize = 2 * 1024 * 1024;
+
+fn valid_b64(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_TOOL_IMAGE_B64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/* Отделяет base64-снимок от текста, чтобы провайдеры без мультимодальных ответов не получали сырой дамп в контекст */
+pub(crate) fn split_tool_media(raw: &str) -> (String, Option<(String, String)>) {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return (raw.to_owned(), None);
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return (raw.to_owned(), None);
+    };
+    let Some(text) = obj.get("result").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return (raw.to_owned(), None);
+    };
+    let Some(img) = obj.get("image").and_then(Value::as_object) else {
+        return (raw.to_owned(), None);
+    };
+    let Some(mime) = img
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .filter(|m| matches!(*m, "image/jpeg" | "image/png" | "image/webp"))
+    else {
+        return (raw.to_owned(), None);
+    };
+    let Some(data) = img.get("data").and_then(Value::as_str).filter(|d| valid_b64(d)) else {
+        return (raw.to_owned(), None);
+    };
+    (text.to_owned(), Some((mime.to_owned(), data.to_owned())))
+}
+
 /// Голос для модели. На старых моделях — запасной голос профиля, а без него голос каталога
 /// заменяем похожим классическим.
 pub(crate) fn voice_for_model<'a>(model: &str, voice: &'a str, fallback: &'a str) -> &'a str {
@@ -337,5 +373,31 @@ mod tests {
         assert_eq!(voice_for_model("gemini-3.8-live", "Kore", ""), "Kore");
         assert_eq!(voice_for_model("gemini-3.8-live", "ru-ru-podcaster-1", "Puck"), "Puck");
         assert_eq!(voice_for_model("gemini-3.8-live", "Kore", "Puck"), "Puck");
+    }
+
+    #[test]
+    fn split_tool_media_extracts_valid_image_and_preserves_plain_text() {
+        let plain = "Компьютер подключён";
+        assert_eq!(split_tool_media(plain), (plain.to_owned(), None));
+
+        let payload = json!({
+            "result": "Окно: Steam",
+            "image": {
+                "mime_type": "image/jpeg",
+                "data": "/9j/4AAQSkZJRg=="
+            }
+        })
+        .to_string();
+        assert_eq!(
+            split_tool_media(&payload),
+            ("Окно: Steam".into(), Some(("image/jpeg".into(), "/9j/4AAQSkZJRg==".into())))
+        );
+
+        let bad_mime = json!({
+            "result": "Окно",
+            "image": { "mime_type": "text/html", "data": "AAAA" }
+        })
+        .to_string();
+        assert_eq!(split_tool_media(&bad_mime), (bad_mime, None));
     }
 }

@@ -4,7 +4,7 @@ use serde_json::json;
 
 // A model selected in the agent field can use the regular Gemini tool loop.
 // Only adapt the per-turn copy. Live and named Interactions agents stay unchanged.
-fn use_chat_model(profile: &mut Profile, defs: &mut Vec<serde_json::Value>) -> bool {
+pub(crate) fn use_chat_model(profile: &mut Profile, defs: &mut Vec<serde_json::Value>) -> bool {
     let model = profile.gemini_agent_id.trim();
     let gemini = match profile.effective_llm_engine() {
         "" => profile.engine == "gemini",
@@ -88,11 +88,8 @@ impl Engine {
         let ask_model = async {
             let (context, mut defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
             let mut profile = p.clone();
-            let timeout = if use_chat_model(&mut profile, &mut defs) {
-                crate::gemini_agent::INTERACTION_REQ_TIMEOUT
-            } else {
-                crate::llm::GEMINI_TEXT_TIMEOUT
-            };
+            let _ = use_chat_model(&mut profile, &mut defs);
+            let timeout = Duration::from_secs(s.limits.clamped().effective_llm_timeout_s());
             let instructions = format!(
                 "{}{}{}\n{context}",
                 self.instructions(&s, &profile),

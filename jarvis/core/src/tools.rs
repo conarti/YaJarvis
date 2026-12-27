@@ -984,6 +984,12 @@ impl Tools {
             defs.push(def("set_lamp"));
         }
         defs.extend(self.host.tools_except(skip_plugin));
+        if crate::tg_media::is_configured(&self.host) {
+            defs.push(def("telegram_send_image"));
+            if crate::tg_media::pc_configured(&self.host) {
+                defs.push(def("telegram_send_pc_capture"));
+            }
+        }
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
@@ -1108,6 +1114,12 @@ impl Tools {
         if name == "speaker_scenario" {
             let Some(home) = crate::home::get() else { return "Умный дом Джарвиса не запущен.".into() };
             return tokio::task::spawn_blocking(move || crate::home::manage::tool(&home, &a)).await.unwrap_or_else(|_| "Не получилось.".into());
+        }
+        if name == "telegram_send_image" {
+            return crate::tg_media::send_image(&self.host, &self.store, &a).await;
+        }
+        if name == "telegram_send_pc_capture" {
+            return crate::tg_media::send_pc_capture(&self.host, &a).await;
         }
         if name == "ask_gemini_agent" {
             let query = field("query");
@@ -1577,7 +1589,8 @@ impl Tools {
                 weather_args.to_string()
             } else { args.to_owned() };
             if let Some(res) = self.host.call_tool(name, &args).await {
-                log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
+                let (preview, _) = crate::gemini::split_tool_media(&res);
+                log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&preview, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
                 }

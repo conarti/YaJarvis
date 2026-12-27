@@ -17,7 +17,56 @@ pub const GEMINI_TEXT_MODEL: &str = "gemini-3.8-flash";
 /// Запасная текстовая модель Gemini: лёгкая и обычно свободная, когда основная перегружена (#81).
 pub const GEMINI_TEXT_FALLBACK: &str = "gemini-3.5-flash-lite";
 /// Сколько ждём один текстовый ответ Gemini. Дольше ждать нет смысла: лучше спросить запасную модель.
-pub(crate) const GEMINI_TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const GEMINI_TEXT_TIMEOUT: Duration = Duration::from_secs(75);
+
+fn prune_old_gemini_tool_images(contents: &mut [Value], keep: usize) {
+    let mut seen = 0usize;
+    for turn in contents.iter_mut().rev() {
+        let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut().rev() {
+            let Some(fr) = part.get_mut("functionResponse").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if fr.contains_key("parts") {
+                if seen < keep {
+                    seen += 1;
+                } else {
+                    fr.remove("parts");
+                }
+            }
+        }
+    }
+}
+
+fn prune_old_openai_tool_images(input: &mut [Value], keep: usize) {
+    let mut seen = 0usize;
+    for item in input.iter_mut().rev() {
+        if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+            continue;
+        }
+        let has_img = item
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("input_image")));
+        if !has_img {
+            continue;
+        }
+        if seen < keep {
+            seen += 1;
+        } else if let Some(arr) = item.get("output").and_then(Value::as_array) {
+            let text = arr
+                .iter()
+                .find(|p| p.get("type").and_then(Value::as_str) == Some("input_text"))
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            item["output"] = Value::String(text);
+        }
+    }
+}
 
 /// Перегрузка или таймаут модели, а не ключа: стоит сразу спросить другую модель.
 pub(crate) fn gemini_overloaded(err: &str) -> bool {
@@ -120,17 +169,23 @@ pub async fn ask_with_history_detail(host:&Host,s:&Settings,p:&Profile,instructi
 }
 
 pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
-    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, GEMINI_TEXT_TIMEOUT).await
+    let timeout = Duration::from_secs(s.limits.clamped().effective_llm_timeout_s());
+    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, timeout).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,gemini_timeout:Duration)->Result<AskReply,String>{
+    let lim = s.limits.clamped();
+    let max_steps = lim.effective_max_steps();
+    let keep_imgs = lim.effective_keep_images();
+    let step_timeout = Duration::from_secs(lim.effective_llm_timeout_s());
+    let _ = gemini_timeout;
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());
     }
     if !explicit.is_empty() && !matches!(explicit, "openai" | "live" | "chatgpt" | "gemini" | "grok") {
-        return ask_plugin(host, explicit, p.effective_llm_model(), instructions, history, text, tools, &defs).await;
+        return ask_plugin(host, explicit, p.effective_llm_model(), instructions, history, text, tools, &defs, max_steps, lim).await;
     }
     let id = if !explicit.is_empty() {
         let id = if explicit == "live" { "openai" } else { explicit };
@@ -170,6 +225,16 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         }
         id
     };
+    let mut adapted;
+    let mut defs = defs;
+    let gemini_timeout = step_timeout;
+    let p = if id == "gemini" && tools.is_some() {
+        adapted = p.clone();
+        let _ = crate::engine::text::use_chat_model(&mut adapted, &mut defs);
+        &adapted
+    } else {
+        p
+    };
     if id == "gemini" && !p.gemini_agent_id.trim().is_empty() && tools.is_some() {
         let answer = crate::gemini_agent::ask(host, s, p, instructions, text, gemini_pool).await?;
         return Ok(AskReply { text: answer, close_dialog: false });
@@ -197,11 +262,12 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     }
     messages.push(json!({"role":"user","content":text}));
     let mut music_turn = crate::music::MusicTurnTracker::default();
-    for _ in 0..5 {
+    for step in 0..max_steps {
+        let active_defs: &[Value] = if step + 1 == max_steps { &[] } else { &defs };
         let mut body=match id {
-            "gemini" => crate::gemini::text_body(&contents, instructions, &defs, p.web_search),
-            "grok"=>{let tools:Vec<_>=defs.iter().filter(|d|d["type"]=="function").map(|d|json!({"type":"function","function":{"name":d["name"],"description":d["description"],"parameters":d["parameters"]}})).collect();let mut body=json!({"model":model,"messages":messages,"stream":false});if !tools.is_empty(){body["tools"]=tools.into();}body},
-            _=>{let mut tools=defs.clone();if p.web_search{tools.push(json!({"type":"web_search"}));}json!({"model":model,"instructions":instructions,"input":input,"tools":tools,"reasoning":{"effort":crate::chatgpt::effort(model,&p.effort)},"store":false,"stream":false})},
+            "gemini" => crate::gemini::text_body(&contents, instructions, active_defs, p.web_search),
+            "grok"=>{let tools:Vec<_>=active_defs.iter().filter(|d|d["type"]=="function").map(|d|json!({"type":"function","function":{"name":d["name"],"description":d["description"],"parameters":d["parameters"]}})).collect();let mut body=json!({"model":model,"messages":messages,"stream":false});if !tools.is_empty(){body["tools"]=tools.into();}body},
+            _=>{let mut tools=active_defs.to_vec();if p.web_search{tools.push(json!({"type":"web_search"}));}json!({"model":model,"instructions":instructions,"input":input,"tools":tools,"reasoning":{"effort":crate::chatgpt::effort(model,&p.effort)},"store":false,"stream":false})},
         };
         let response = if id == "gemini" {
             let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
@@ -268,7 +334,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                 gemini_text_without_pool(&provider, key, &gemini_models, &body, &p.gemini_effort, gemini_timeout).await?
             }
         } else {
-            provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), Duration::from_secs(60)).await?
+            provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), step_timeout).await?
         };
         let (answer,calls)=decode(id,&response)?;
         if id == "gemini" && p.web_search {
@@ -302,29 +368,65 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         }
         let mut gemini_results=vec![];
         for call in calls {
-            let result = run_tool(tools, &defs, &call).await?;
+            let raw = run_tool(tools, &defs, &call, lim).await?;
+            let (result, media) = crate::gemini::split_tool_media(&raw);
             if call.name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(AskReply { text: String::new(), close_dialog: false });
             }
             music_turn.observe_tool(&call.name, &call.arguments, &result);
             match id {
-                "gemini"=>{let mut value=json!({"name":call.name,"response":{"result":result}});if !call.id.is_empty(){value["id"]=call.id.into();}gemini_results.push(json!({"functionResponse":value}));},
-                "grok"=>messages.push(json!({"role":"tool","tool_call_id":call.id,"content":result})),
-                _=>input.push(json!({"type":"function_call_output","call_id":call.id,"output":result})),
+                "gemini" => {
+                    let mut value = json!({"name": call.name, "response": {"result": result}});
+                    if !call.id.is_empty() {
+                        value["id"] = call.id.into();
+                    }
+                    if let Some((mime, data)) = media {
+                        value["parts"] = json!([{"inlineData": {"mimeType": mime, "data": data}}]);
+                    }
+                    gemini_results.push(json!({"functionResponse": value}));
+                }
+                "grok" => messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": result})),
+                _ => {
+                    let output = match media {
+                        Some((mime, data)) => json!([
+                            {"type": "input_text", "text": result},
+                            {"type": "input_image", "image_url": format!("data:{mime};base64,{data}")}
+                        ]),
+                        None => Value::String(result),
+                    };
+                    input.push(json!({"type": "function_call_output", "call_id": call.id, "output": output}));
+                }
             }
         }
-        if !gemini_results.is_empty(){contents.push(json!({"role":"user","parts":gemini_results}));}
+        if !gemini_results.is_empty(){
+            contents.push(json!({"role":"user","parts":gemini_results}));
+            if let Some(keep) = keep_imgs {
+                prune_old_gemini_tool_images(&mut contents, keep);
+            }
+        } else if id != "grok" && let Some(keep) = keep_imgs {
+            prune_old_openai_tool_images(&mut input, keep);
+        }
+        if step + 2 == max_steps {
+            match id {
+                "gemini" => contents.push(json!({"role":"user","parts":[{"text":"Кратко сообщи пользователю, какие шаги уже выполнены и на чём остановились."}]})),
+                "grok" => messages.push(json!({"role":"user","content":"Кратко сообщи пользователю, какие шаги уже выполнены и на чём остановились."})),
+                _ => input.push(json!({"role":"user","content":"Кратко сообщи пользователю, какие шаги уже выполнены и на чём остановились."})),
+            }
+        }
     }
-    Err("Модель не закончила за 5 шагов".into())
+    Ok(AskReply { text: "Выполнил серию действий, скажи, если нужно продолжить.".into(), close_dialog: false })
 }
-async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, String> {
-    if call.name.is_empty() || call.name.len() > 100 || call.arguments.len() > 256 * 1024 {
+async fn run_tool(tools: &Tools, defs: &[Value], call: &Call, lim: crate::settings::LimitsSettings) -> Result<String, String> {
+    if call.name.is_empty() || call.name.len() > 100 || call.arguments.len() > 512 * 1024 {
         return Err("Неверный вызов инструмента".into());
     }
     if !defs.iter().any(|def| def["name"] == call.name) {
         return Err("Модель вызвала необъявленный инструмент".into());
     }
-    let limit = if call.name == "play_music" { 35 } else { 15 };
+    let limit = match call.name.as_str() {
+        "telegram_send_image" | "telegram_send_pc_capture" | "ask_gemini_agent" | "play_music" => lim.effective_media_timeout_s(),
+        _ => lim.effective_tool_timeout_s(),
+    };
     crate::lat::mark(&format!("инструмент {}: старт", call.name));
     let tool_result = tokio::time::timeout(Duration::from_secs(limit), tools.call(&call.name, &call.arguments)).await;
     crate::lat::mark(&format!("инструмент {}: готов", call.name));
@@ -356,7 +458,7 @@ async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value]) -> Result<AskReply, String> {
+async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value], max_steps: usize, lim: crate::settings::LimitsSettings) -> Result<AskReply, String> {
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({"role":"system","content":instructions}));
     for turn in history {
@@ -367,15 +469,16 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
         json!({"type":"function","function":{"name":def["name"],"description":def["description"],"parameters":def["parameters"]}})
     }).collect();
     let mut music_turn = crate::music::MusicTurnTracker::default();
-    for _ in 0..5 {
-        let mut payload = json!({"messages":messages,"tools":schemas});
+    for step in 0..max_steps {
+        let active_schemas: &[Value] = if step + 1 == max_steps { &[] } else { &schemas };
+        let mut payload = json!({"messages":messages,"tools":active_schemas});
         if !model.is_empty() {
             payload["model"] = json!(model);
         }
         let response = host.plugin_chat(id, payload).await?;
         let answer = response.as_str().or_else(|| response["text"].as_str()).unwrap_or_default().trim();
         let Some(calls) = response.get("tool_calls").and_then(Value::as_array).filter(|calls| !calls.is_empty()) else {
-            if answer.is_empty() || answer.len() > 32 * 1024 {
+            if answer.is_empty() || answer.len() > 64 * 1024 {
                 return Err("Текстовый плагин вернул пустой или слишком длинный ответ".into());
             }
             return Ok(AskReply {
@@ -386,7 +489,7 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
         let Some(tools) = tools else {
             return Err("Инструменты отключены".into());
         };
-        if calls.len() > 16 { return Err("Плагин вернул слишком много вызовов инструментов".into()); }
+        if calls.len() > 128 { return Err("Плагин вернул слишком много вызовов инструментов".into()); }
         let mut parsed = Vec::with_capacity(calls.len());
         let mut ids = std::collections::HashSet::new();
         for call in calls {
@@ -395,7 +498,7 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
             let name = field("name")?;
             let arguments = field("arguments")?;
             if id.is_empty() || id.len() > 128 || !ids.insert(id)
-                || arguments.len() > 32 * 1024 || !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
+                || arguments.len() > 128 * 1024 || !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
                 || !schemas.iter().any(|schema| schema["function"]["name"] == name)
             {
                 return Err("Плагин вернул неверный или необъявленный инструмент".into());
@@ -405,7 +508,7 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
         let tool_calls: Vec<_> = parsed.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
         messages.push(json!({"role":"assistant","content":answer,"tool_calls":tool_calls}));
         for call in parsed {
-            let output = run_tool(tools, defs, &call).await?;
+            let output = run_tool(tools, defs, &call, lim).await?;
             if call.name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(AskReply { text: String::new(), close_dialog: false });
             }
@@ -413,7 +516,7 @@ async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, hist
             messages.push(json!({"role":"tool","tool_call_id":call.id,"content":output}));
         }
     }
-    Err("Текстовый плагин не закончил за 5 шагов".into())
+    Ok(AskReply { text: "Выполнил серию действий, скажи, если нужно продолжить.".into(), close_dialog: false })
 }
 
 const STOP_INTENT_CLASSIFIER_PROMPT: &str = "Ты строгий классификатор намерения пользователя умной колонки. Тебе передана ОДНА последняя фраза пользователя (расшифровка речи, возможны опечатки, сленг и мат). Ответь ТОЛЬКО одним словом: YES или NO.\nОтветь YES ТОЛЬКО если пользователь в этой фразе ЯВНО просит или требует от ассистента замолчать, перестать говорить, уйти, отключиться или завершить разговор (включая разговорные, грубые, нецензурные или прощальные формы, например «завали ебало», «давай закругляться», «всё, на сегодня хватит», «можешь отдыхать»).\nОтветь NO во всех остальных случаях:\n- оскорбление, ругань, спор или недовольство БЕЗ просьбы замолчать/уйти («ты тупой», «чё за бред», «не умничай»);\n- вопрос или претензия («почему ты не замолчал?», «что ты молчишь?»);\n- просьба выключить или остановить устройство, свет, музыку, пылесос, таймер, а не сам разговор;\n- пересказ чужих слов, цитата или вопрос о переводе («он сказал закрой рот», «как по-английски заткнись»);\n- любые сомнения или двусмысленность.";
@@ -496,7 +599,7 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
         "grok"=>{let message=&response["choices"][0]["message"];answer=field(message,"content");for call in message["tool_calls"].as_array().into_iter().flatten(){calls.push(Call{name:field(&call["function"],"name"),arguments:field(&call["function"],"arguments"),id:field(call,"id")});}},
         _=>{for item in response["output"].as_array().ok_or("OpenAI не вернул output")?{match item["type"].as_str(){Some("function_call")=>calls.push(Call{name:field(item,"name"),arguments:field(item,"arguments"),id:field(item,"call_id")}),Some("message")=>for part in item["content"].as_array().into_iter().flatten(){if part["type"]=="output_text"{answer.push_str(&field(part,"text"));}},_=>{}}}},
     }
-    if calls.len()>32{return Err("Модель вернула слишком много инструментов".into());}Ok((answer,calls))
+    if calls.len()>128{return Err("Модель вернула слишком много инструментов".into());}Ok((answer,calls))
 }
 #[cfg(test)]mod tests{use super::*;
 #[test]fn gemini_overload_and_timeout_move_to_the_fallback_model(){

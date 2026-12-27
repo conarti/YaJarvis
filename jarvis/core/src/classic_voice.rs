@@ -8,7 +8,8 @@ use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
-    closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
+    closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,
+    stop:tokio::sync::Notify,onset:tokio::sync::Notify,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -109,11 +110,12 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
+        let min_vf = settings.limits.clamped().effective_min_voiced_frames();
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
-            let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
+            let mut vad=Capture::boosted_with_frames(silence_s,initial_background,boost_db,min_vf);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
             let mut tasks=tokio::task::JoinSet::new();
             let mut hearing=tokio::task::JoinSet::<(u64,Result<String,String>)>::new();
@@ -121,6 +123,13 @@ impl Classic {
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
+                _=actor.onset.notified(),if barge=>{
+                    if !tasks.is_empty() {
+                        tasks.abort_all();
+                    }
+                    actor.generation.fetch_add(1,Ordering::SeqCst);
+                    actor.interrupted.store(true,Ordering::SeqCst);
+                },
                 Some(text)=messages.recv()=>{
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
@@ -605,6 +614,8 @@ impl Session for Classic {
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
+    fn gates_echo_until_onset(&self)->bool{true}
+    fn speech_onset(&self){self.onset.notify_one();}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
 }
 /// Сколько звука до начала речи уходит в распознавание: 0,3 с.
@@ -620,6 +631,7 @@ pub(crate) struct Capture {
     silence: usize,
     speaking: bool,
     voiced_frames: usize,
+    min_voiced_frames: usize,
     silence_limit: usize,
     use_peak: bool,
     boost_db: i64,
@@ -638,8 +650,12 @@ impl Default for Capture {
 impl Capture {
     /// Звук уже усилен на `boost_db`: фон усиливаем так же, а порог второй раз не опускаем.
     fn boosted(silence_s: f64, background: f32, boost_db: i64) -> Self {
+        Self::boosted_with_frames(silence_s, background, boost_db, 5)
+    }
+
+    fn boosted_with_frames(silence_s: f64, background: f32, boost_db: i64, min_vf: usize) -> Self {
         let gain = 10f32.powf(boost_db.clamp(0, 24) as f32 / 20.0);
-        Self::new(silence_s, background * gain, 0)
+        Self { min_voiced_frames: min_vf.clamp(1, 20), ..Self::new(silence_s, background * gain, 0) }
     }
 
     fn new(silence_s: f64, initial_background: f32, boost_db: i64) -> Self {
@@ -650,6 +666,7 @@ impl Capture {
             silence: 0,
             speaking: false,
             voiced_frames: 0,
+            min_voiced_frames: 5,
             silence_limit,
             use_peak: true,
             boost_db,
@@ -661,7 +678,7 @@ impl Capture {
     }
 
     pub(crate) fn local(silence_s: f64, background: f32, boost_db: i64) -> Self {
-        Self { use_peak: false, ..Self::new(silence_s, background, boost_db) }
+        Self { use_peak: false, min_voiced_frames: 2, ..Self::new(silence_s, background, boost_db) }
     }
 
     /// Фраза не начнётся, пока звучит отклик. Сам звук сохраняется: если человек заговорил
@@ -740,7 +757,8 @@ impl Capture {
                 self.silence = 0;
                 let vf = std::mem::take(&mut self.voiced_frames);
                 let result = std::mem::take(&mut self.speech);
-                if result.len() >= 3200 && vf >= 2 {
+                let min_vf = if self.use_peak { self.min_voiced_frames } else { 2 };
+                if result.len() >= 3200 && vf >= min_vf {
                     finished.push(result);
                 }
             }

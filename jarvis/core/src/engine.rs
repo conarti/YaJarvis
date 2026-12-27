@@ -36,7 +36,7 @@ pub(crate) const RATE: usize = 16000;
 const BUILTIN_PHRASES: &[&str] = &["включи свет", "выключи свет", "включи весь свет", "выключи весь свет"];
 pub(crate) const INTERRUPTED: &str = "озвучку прервали";
 #[path="text.rs"]
-mod text;
+pub(crate) mod text;
 #[path="voice_preview.rs"]
 pub(crate) mod voice_preview;
 #[path="wake_reply.rs"]
@@ -1676,6 +1676,8 @@ impl Engine {
                 let mut late: Vec<i16> = Vec::new();
                 let mut last_render_gen: u64 = 0;
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
+                let mut onset_preroll: VecDeque<i16> = VecDeque::with_capacity(RATE * 240 / 1000 + 640);
+                let mut last_muted_at: Option<Instant> = None;
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -1771,6 +1773,8 @@ impl Engine {
                         render_chunk.clear();
                         clean.clear();
                         late.clear();
+                        onset_preroll.clear();
+                        last_muted_at = None;
                         last_render_gen = 0;
                         if let Some(s) = double_talk.reset() {
                             log::info!(
@@ -1779,12 +1783,21 @@ impl Engine {
                             );
                         }
                     }
+                    if muted_input {
+                        last_muted_at = Some(Instant::now());
+                    }
+                    let tail_ms = e.store.echo_tail_ms();
+                    let answer_sounding = muted_input
+                        || (tail_ms > 0
+                            && last_muted_at.is_some_and(|t| {
+                                Instant::now().saturating_duration_since(t) < Duration::from_millis(tail_ms)
+                            }));
                     let activity_pcm: &[i16] = if (live.is_some() || holding) && !mic_muted {
                         &clean
                     } else {
                         &raw
                     };
-                    let heard = !muted_input && !input_locked && !activity_pcm.is_empty() && activity.observe(activity_pcm, busy, boost_db);
+                    let heard = !answer_sounding && !input_locked && !activity_pcm.is_empty() && activity.observe(activity_pcm, busy, boost_db);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
                     if heard {
                         let now = Instant::now();
@@ -1994,7 +2007,7 @@ impl Engine {
                         }
                     }
                     if let Some(v) = e.intonation.get() {
-                        if live.is_some() && !mic_muted && playback_active && barge_enabled && !closing {
+                        if live.is_some() && !mic_muted && muted_input && barge_enabled && !closing {
                             v.feed_multi(&raw, multi.as_deref());
                         } else {
                             v.idle();
@@ -2005,10 +2018,12 @@ impl Engine {
                             replay.push(&clean);
                         }
                         if mic_muted {
+                            onset_preroll.clear();
                             let _ = double_talk.reset();
                             feed_silence(&*live, raw.len());
                         } else if !clean.is_empty() {
                             if closing {
+                                onset_preroll.clear();
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
                                         "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
@@ -2016,11 +2031,13 @@ impl Engine {
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
-                            } else if hides_answer_echo(barge_enabled, muted_input) {
+                            } else if hides_answer_echo(barge_enabled, answer_sounding) {
+                                onset_preroll.clear();
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
-                            } else if playback_active && barge_enabled {
-                                if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
+                            } else if answer_sounding && barge_enabled {
+                                let just_triggered = double_talk.observe(&clean, e.human_speaking(), proc_stats);
+                                if just_triggered {
                                     log::info!(
                                         "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
                                         proc_stats.erle_db,
@@ -2032,10 +2049,27 @@ impl Engine {
                                     live.dialog().confirmed_speech(Instant::now());
                                     live.speech_onset();
                                 }
-                                // The detector can interrupt playback, but waiting for it
-                                // must not erase the first consonant of a short command.
-                                feed_voice(&*live, &clean, boost_db);
+                                if live.gates_echo_until_onset() {
+                                    if double_talk.is_triggered() {
+                                        if !onset_preroll.is_empty() {
+                                            let pre: Vec<i16> = onset_preroll.drain(..).collect();
+                                            feed_voice(&*live, &pre, boost_db);
+                                        }
+                                        feed_voice(&*live, &clean, boost_db);
+                                    } else {
+                                        let cap = voice_input::DoubleTalkDetector::KEEP;
+                                        let over = (onset_preroll.len() + clean.len()).saturating_sub(cap);
+                                        if over > 0 {
+                                            onset_preroll.drain(..over.min(onset_preroll.len()));
+                                        }
+                                        onset_preroll.extend(clean.iter().copied());
+                                        feed_silence(&*live, clean.len());
+                                    }
+                                } else {
+                                    feed_voice(&*live, &clean, boost_db);
+                                }
                             } else {
+                                onset_preroll.clear();
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
                                         "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",

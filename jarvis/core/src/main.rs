@@ -16,6 +16,7 @@ mod live_stats;
 mod buttons;
 mod sounds;
 mod speakervol;
+mod tg_media;
 mod cmdspot;
 mod counter;
 mod delayed;

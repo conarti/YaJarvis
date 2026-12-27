@@ -645,5 +645,62 @@
    "type": "object"
   },
   "type": "function"
+ },
+ "telegram_send_image": {
+  "description": "Отправить владельцу картинку в Telegram: либо по прямой ссылке из интернета (image_url), либо сгенерировать новое изображение по текстовому описанию (prompt) и сразу прислать его в чат Telegram. Работает независимо от того, включён ли компьютер.",
+  "name": "telegram_send_image",
+  "parameters": {
+   "properties": {
+    "image_url": {
+     "description": "прямая ссылка http/https на изображение в интернете (если нужно отправить готовую найденную картинку)",
+     "type": "string"
+    },
+    "prompt": {
+     "description": "подробное описание изображения для генерации (если просят нарисовать, сгенерировать или прислать картинку без готовой ссылки)",
+     "type": "string"
+    },
+    "caption": {
+     "description": "необязательная короткая подпись к картинке в Telegram",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "type": "function"
+ },
+ "telegram_send_pc_capture": {
+  "description": "Сделать полноразмерный скриншот или записать видео-скринкаст экрана домашнего Windows-ПК и отправить владельцу в Telegram. Для записи действий на видео: 1) СНАЧАЛА вызови mode=\"screencast\" (запись стартует мгновенно в фоне и НЕ блокирует следующие вызовы, передай с запасом duration_sec=45..90), 2) выполни нужные действия на ПК через quick_pc_action / pc_ui_action, 3) в конце вызови mode=\"stop_screencast\", чтобы сразу остановить запись и отправить готовое видео в Telegram. Если нужно просто записать происходящее на экране без действий, вызови только mode=\"screencast\" с нужным duration_sec - по истечении времени ролик отправится автоматически.",
+  "name": "telegram_send_pc_capture",
+  "parameters": {
+   "properties": {
+    "mode": {
+     "description": "screenshot - мгновенный снимок экрана ПК; screencast - старт фоновой видеозаписи экрана ПК в MP4; stop_screencast - завершить текущую запись скринкаста после выполнения действий и сразу отправить видео в Telegram",
+     "enum": ["screenshot", "screencast", "stop_screencast"],
+     "type": "string"
+    },
+    "scope": {
+     "description": "для screenshot: monitor - весь экран (по умолчанию), window - только активное окно",
+     "enum": ["monitor", "window"],
+     "type": "string"
+    },
+    "duration_sec": {
+     "description": "для screencast: максимальная длительность записи видео в секундах от 2 до 180 (по умолчанию 30; если планируется серия действий на ПК, ставь с запасом 45..90 и завершай через stop_screencast)",
+     "type": "integer"
+    },
+    "original_quality": {
+     "description": "для screenshot: true - отправить PNG файлом без сжатия, false - обычным фото в ленту (по умолчанию false)",
+     "type": "boolean"
+    },
+    "caption": {
+     "description": "необязательная подпись к скриншоту или видео в Telegram",
+     "type": "string"
+    }
+   },
+   "required": [
+    "mode"
+   ],
+   "type": "object"
+  },
+  "type": "function"
  }
 }

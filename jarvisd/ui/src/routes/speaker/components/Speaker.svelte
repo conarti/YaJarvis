@@ -70,6 +70,84 @@
   };
 
   const nightDefaults = { enabled: false, from: "23:00", to: "08:00", voice: 20, bright: 10, speaker: 3 };
+  const limitDefaults = {
+    limit_tool_steps: true,
+    max_tool_steps: 64,
+    limit_llm_timeout: true,
+    llm_timeout_s: 75,
+    limit_tool_timeout: true,
+    tool_timeout_s: 60,
+    limit_media_timeout: true,
+    media_timeout_s: 120,
+    limit_tool_images: true,
+    keep_tool_images: 3,
+    limit_screencast: true,
+    screencast_max_s: 180,
+    limit_echo_tail: true,
+    echo_tail_ms: 220,
+    limit_min_speech: true,
+    min_speech_ms: 100,
+  };
+  const toolLimitRanges = [
+    {
+      toggleKey: "limit_tool_steps", toggleLabel: "Ограничивать число шагов",
+      toggleHint: "Если выключить, серия действий не прервётся по числу вызовов инструментов.",
+      key: "max_tool_steps", label: "Максимум шагов за запрос", min: 5, max: 200, step: 5,
+      hint: "Сколько последовательных вызовов инструментов разрешено за одну команду.",
+      format: String,
+    },
+    {
+      toggleKey: "limit_llm_timeout", toggleLabel: "Ограничивать ожидание ответа на шаге",
+      toggleHint: "Если выключить, долгие размышления сервиса не будут обрываться по таймеру.",
+      key: "llm_timeout_s", label: "Таймаут ответа на шаге", min: 15, max: 300, step: 5,
+      hint: "Сколько ждать ответ сервиса на каждом шаге цепочки.",
+      format: (v) => `${v} с`,
+    },
+    {
+      toggleKey: "limit_tool_timeout", toggleLabel: "Ограничивать время обычного инструмента",
+      toggleHint: "Если выключить, команды плагинов и действия на ПК смогут выполняться без жёсткого таймера.",
+      key: "tool_timeout_s", label: "Таймаут обычного инструмента", min: 10, max: 300, step: 5,
+      hint: "Максимальное время одного действия плагина или клика на ПК.",
+      format: (v) => `${v} с`,
+    },
+    {
+      toggleKey: "limit_media_timeout", toggleLabel: "Ограничивать время медиа и скринкастов",
+      toggleHint: "Если выключить, генерация картинок, загрузка видео и музыки не будут прерываться по таймеру.",
+      key: "media_timeout_s", label: "Таймаут медиа и скринкастов", min: 30, max: 600, step: 10,
+      hint: "Лимит ожидания отправки изображений, скринкастов и музыки.",
+      format: (v) => `${v} с`,
+    },
+    {
+      toggleKey: "limit_tool_images", toggleLabel: "Очищать старые снимки экрана в контексте",
+      toggleHint: "Если выключить, в контексте сохранятся абсолютно все промежуточные скриншоты серии.",
+      key: "keep_tool_images", label: "Снимков экрана в контексте", min: 1, max: 15, step: 1,
+      hint: "Сколько последних снимков экрана хранить в длинной серии действий, чтобы шаги не замедлялись.",
+      format: (v) => `${v} шт.`,
+    },
+    {
+      toggleKey: "limit_screencast", toggleLabel: "Ограничивать длительность скринкаста ПК",
+      toggleHint: "Если выключить, запись экрана сможет идти до часа или до ручной команды остановки.",
+      key: "screencast_max_s", label: "Максимум записи скринкаста ПК", min: 10, max: 300, step: 10,
+      hint: "Верхний предел длительности одного видеоролика экрана компьютера.",
+      format: (v) => `${v} с`,
+    },
+  ];
+  const audioGuardRanges = [
+    {
+      toggleKey: "limit_echo_tail", toggleLabel: "Пауза микрофона после ответа динамика",
+      toggleHint: "Если выключить, микрофон открывается сразу без защитного окна затухания эха комнаты.",
+      key: "echo_tail_ms", label: "Пауза микрофона после ответа", min: 20, max: 1200, step: 20,
+      hint: "Дополнительное окно тишины после речи динамика, чтобы эхо комнаты не попадало на ввод.",
+      format: (v) => `${v} мс`,
+    },
+    {
+      toggleKey: "limit_min_speech", toggleLabel: "Фильтровать короткие звуки и щелчки",
+      toggleHint: "Если выключить, на распознавание будут отправляться даже очень короткие импульсы звука.",
+      key: "min_speech_ms", label: "Фильтр коротких звуков", min: 40, max: 400, step: 20,
+      hint: "Короткие щелчки мыши, клавиш и шорохи меньше этого порога игнорируются.",
+      format: (v) => `${v} мс`,
+    },
+  ];
 </script>
 
 <script>
@@ -139,6 +217,28 @@
     catch { vqe = null; }
   }
   let night = $derived({ ...nightDefaults, ...settings.night });
+  let limits = $derived({ ...limitDefaults, ...(settings.limits || {}) });
+  function patchLimit(key, value, msg = "Лимит сохранён") {
+    return save("limits." + key, () => ({ limits: { ...limits, [key]: value } }), msg);
+  }
+  function resetLimits() {
+    return save("limits.reset", () => ({ limits: { ...limitDefaults } }), "Лимиты сброшены по умолчанию");
+  }
+  function disableAllLimits() {
+    return save("limits.disable_all", () => ({
+      limits: {
+        ...limits,
+        limit_tool_steps: false,
+        limit_llm_timeout: false,
+        limit_tool_timeout: false,
+        limit_media_timeout: false,
+        limit_tool_images: false,
+        limit_screencast: false,
+        limit_echo_tail: false,
+        limit_min_speech: false,
+      },
+    }), "Все ограничения отключены");
+  }
   let tapScenes = $state.raw([]);
   let haOn = $derived(!!state.home_assistant?.configured);
   $effect(() => {
@@ -645,6 +745,44 @@
   </div>
   {/if}
 {/snippet}
+
+{#snippet limitItem(r)}
+  {@render toggle(r.toggleLabel, "limits." + r.toggleKey, limits[r.toggleKey] !== false,
+    (v) => patchLimit(r.toggleKey, v, v ? `${r.toggleLabel}: включено` : `${r.toggleLabel}: выключено`),
+    r.toggleHint)}
+  <div class="f" class:off={limits[r.toggleKey] === false}>
+    <label for={"limit-" + r.key}>{r.label}</label>
+    <SettingRange id={"limit-" + r.key} label={r.label} min={r.min} max={r.max} step={r.step}
+      value={limits[r.key]} format={r.format}
+      disabled={limits[r.toggleKey] === false || pending.has("limits." + r.key)}
+      onchange={(v) => patchLimit(r.key, v)} />
+    {#if r.hint}<small>{r.hint}</small>{/if}
+  </div>
+{/snippet}
+
+{#snippet limitStepFields()}
+  {#each toolLimitRanges as r (r.key)}
+    {@render limitItem(r)}
+  {/each}
+{/snippet}
+
+{#snippet limitAudioFields()}
+  {#each audioGuardRanges as r (r.key)}
+    {@render limitItem(r)}
+  {/each}
+  <div class="f">
+    <label for="limits-disable-all">Быстрое управление</label>
+    <span class="ctl">
+      <button id="limits-disable-all" type="button" class="btn" disabled={pending.has("limits.disable_all")} onclick={disableAllLimits}>
+        Отключить все
+      </button>
+      <button id="limits-reset" type="button" class="btn" disabled={pending.has("limits.reset")} onclick={resetLimits}>
+        По умолчанию
+      </button>
+    </span>
+    <small>Можно выключать каждый пункт по отдельности или разом отключить либо вернуть все пороги.</small>
+  </div>
+{/snippet}
 <div class="device-body" data-section={section}>
 {#if section==="audio"}
 {@render settingSection("Воспроизведение",
@@ -681,6 +819,9 @@
 
 {:else if section==="alice"}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
+{:else if section==="limits"}
+  {@render settingSection("Цепочки и инструменты", "Лимиты шагов, времени ожидания и памяти скриншотов", limitStepFields)}
+  {@render settingSection("Защита микрофона от эха и помех", "Пороги отсечения собственной речи колонки и коротких бытовых звуков", limitAudioFields)}
 {:else if section==="system"}
   {#if supportsBattery && battery?.present}
     {@render settingSection("Аккумулятор", "", batteryFields)}

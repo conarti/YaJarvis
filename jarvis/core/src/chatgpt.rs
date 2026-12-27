@@ -675,11 +675,12 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
     let started = Instant::now();
     let mut executed: Vec<String> = Vec::new();
     let mut music_turn = crate::music::MusicTurnTracker::default();
-    for _ in 0..5 {
+    let max_steps = crate::settings::runtime_max_tool_steps();
+    for _ in 0..max_steps {
         let step_timeout = if executed.is_empty() {
             Duration::from_secs(60)
         } else {
-            let rem = Duration::from_secs(40).saturating_sub(started.elapsed());
+            let rem = Duration::from_secs(240).saturating_sub(started.elapsed());
             if rem < Duration::from_secs(3) {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {
                     log::warn!(
@@ -689,7 +690,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                     return Ok(reply);
                 }
             }
-            rem.min(Duration::from_secs(18))
+            rem.min(Duration::from_secs(45))
         };
         let n = match host.provider("chatgpt") {
             Ok(n) => n,
@@ -726,7 +727,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             return Ok(BrainReply { text: answer, close_dialog });
         }
         let Some(tools) = tools else { return Err("модель попросила инструмент, которого нет".into()) };
-        if calls.len()>32{return Err("Слишком много вызовов инструментов".into());}
+        if calls.len()>128{return Err("Слишком много вызовов инструментов".into());}
         let full_output=r["output"].as_array();
         if let Some(output)=full_output{
             if output.iter().any(|item| item["type"] == "web_search_call") {
@@ -740,7 +741,10 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             let name = c.get("name").and_then(Value::as_str).unwrap_or("");
             if !defs.iter().any(|d|d["name"]==name){return Err("Модель вызвала необъявленный инструмент".into());}
             let args = c.get("arguments").and_then(Value::as_str).unwrap_or("");
-            let limit = if name == "play_music" { 35 } else { 15 };
+            let limit = match name {
+                "telegram_send_image" | "telegram_send_pc_capture" | "ask_gemini_agent" | "play_music" => crate::settings::runtime_media_timeout_s(),
+                _ => crate::settings::runtime_tool_timeout_s(),
+            };
             // В классическом режиме локальный разбор уже отработал до модели.
             let taken = if p.is_classic() { None } else { tools.taken_by_speaker(name, args).await };
             let by_speaker = taken.is_some();
@@ -782,7 +786,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
     if let Some(reply) = recover_after_tools(&executed, &music_turn) {
         return Ok(reply);
     }
-    Err("модель не закончила за 5 шагов".into())
+    Ok(BrainReply { text: "Выполнил серию действий, скажи, если нужно продолжить.".into(), close_dialog: false })
 }
 
 #[cfg(test)]
