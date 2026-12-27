@@ -650,6 +650,12 @@ impl Dialog {
         self.st.lock().unwrap().last_input.is_some_and(|at| at >= since)
     }
 
+    /// Момент последней подтверждённой речи или входной активности микрофона в этой сессии.
+    pub fn last_user_input_at(&self) -> Option<Instant> {
+        let st = self.st.lock().unwrap();
+        st.last_speech.max(st.last_input)
+    }
+
     /// Сколько раз человек что-то сказал в этом разговоре.
     pub fn user_turns(&self) -> usize {
         self.st.lock().unwrap().user_turns

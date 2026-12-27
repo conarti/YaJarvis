@@ -87,6 +87,20 @@
     echo_tail_ms: 220,
     limit_min_speech: true,
     min_speech_ms: 100,
+    limit_click_filter: true,
+    click_rms_min: 180,
+    limit_barge_rms: true,
+    barge_in_rms: 260,
+    limit_barge_hold: true,
+    barge_hold_ms: 700,
+    limit_play_buffer: true,
+    play_buffer_ms: 2500,
+    limit_unanswered_wake: true,
+    unanswered_wake_s: 25,
+    limit_utterance: true,
+    max_utterance_s: 45,
+    limit_silent_session: true,
+    silent_session_s: 45,
   };
   const toolLimitRanges = [
     {
@@ -141,11 +155,62 @@
       format: (v) => `${v} мс`,
     },
     {
-      toggleKey: "limit_min_speech", toggleLabel: "Фильтровать короткие звуки и щелчки",
-      toggleHint: "Если выключить, на распознавание будут отправляться даже очень короткие импульсы звука.",
-      key: "min_speech_ms", label: "Фильтр коротких звуков", min: 40, max: 400, step: 20,
-      hint: "Короткие щелчки мыши, клавиш и шорохи меньше этого порога игнорируются.",
+      toggleKey: "limit_min_speech", toggleLabel: "Фильтровать короткие звуки по длительности",
+      toggleHint: "Если выключить, на распознавание будут отправляться даже самые короткие импульсы звука.",
+      key: "min_speech_ms", label: "Минимальная длительность речи", min: 40, max: 400, step: 20,
+      hint: "Короткие шорохи и импульсы короче этого порога игнорируются.",
       format: (v) => `${v} мс`,
+    },
+    {
+      toggleKey: "limit_click_filter", toggleLabel: "Отсекать щелчки мыши и клавиатуры",
+      toggleHint: "Если выключить, одиночные резкие пики громкости снова смогут запускать запись фразы.",
+      key: "click_rms_min", label: "Порог энергии голоса против щелчков (RMS)", min: 60, max: 600, step: 20,
+      hint: "Отличает плавную голосовую волну от одиночных щелчков мыши, клавиш и стуков. Выше - строже отсечка.",
+      format: String,
+    },
+    {
+      toggleKey: "limit_barge_rms", toggleLabel: "Порог громкости для перебивания ответа",
+      toggleHint: "Если выключить, перебивание срабатывает без проверки минимальной громкости на входе.",
+      key: "barge_in_rms", label: "Минимальный уровень голоса при перебивании (RMS)", min: 80, max: 800, step: 20,
+      hint: "Насколько громко нужно заговорить поверх ответа, чтобы остановить речь колонки. Выше - меньше самоперебиваний.",
+      format: String,
+    },
+    {
+      toggleKey: "limit_barge_hold", toggleLabel: "Автозакрытие микрофона после перебивания",
+      toggleHint: "Если выключить, открытый перебиванием шлюз остаётся открытым до конца ответа динамика.",
+      key: "barge_hold_ms", label: "Удержание микрофона при перебивании", min: 200, max: 2500, step: 100,
+      hint: "Через сколько миллисекунд тишины снова закрывать микрофон от эха, если ответ ещё продолжается.",
+      format: (v) => `${v} мс`,
+    },
+  ];
+  const playbackLimitRanges = [
+    {
+      toggleKey: "limit_play_buffer", toggleLabel: "Плавная подкачка буфера динамика",
+      toggleHint: "Если выключить, синтезированный ответ выгружается в очередь плеера целиком без окна упреждения.",
+      key: "play_buffer_ms", label: "Окно упреждения буфера плеера", min: 500, max: 15000, step: 500,
+      hint: "Сколько звука держать впереди воспроизведения, чтобы длинные ответы не переполняли буфер и сразу прерывались.",
+      format: (v) => `${(v / 1000).toLocaleString("ru-RU")} с`,
+    },
+    {
+      toggleKey: "limit_unanswered_wake", toggleLabel: "Закрывать пустую активацию без ответа",
+      toggleHint: "Если выключить, сессия после активации не закроется по короткому таймауту первой реплики.",
+      key: "unanswered_wake_s", label: "Ожидание после активации без ответа", min: 5, max: 180, step: 5,
+      hint: "Через сколько секунд тишины после окончания первой реплики закрыть сессию, если ответа так и не последовало. Пока вы говорите, таймер ждёт.",
+      format: (v) => `${v} с`,
+    },
+    {
+      toggleKey: "limit_utterance", toggleLabel: "Ограничивать максимальную длину одной реплики",
+      toggleHint: "Если выключить, одна непрерывная фраза без пауз может длиться до 3 минут.",
+      key: "max_utterance_s", label: "Максимальная длина одной фразы (VAD)", min: 10, max: 180, step: 5,
+      hint: "Предел непрерывной записи одной реплики без пауз до принудительной отправки в распознавание.",
+      format: (v) => `${v} с`,
+    },
+    {
+      toggleKey: "limit_silent_session", toggleLabel: "Автозакрытие зависшей молчащей сессии",
+      toggleHint: "Если выключить, открытый диалог не закроется по общему лимиту тишины до часа.",
+      key: "silent_session_s", label: "Таймаут бездействия открытой сессии", min: 10, max: 300, step: 5,
+      hint: "Страховочное закрытие разговора после окончания ответа, если сессия осталась открытой без активности.",
+      format: (v) => `${v} с`,
     },
   ];
 </script>
@@ -236,6 +301,13 @@
         limit_screencast: false,
         limit_echo_tail: false,
         limit_min_speech: false,
+        limit_click_filter: false,
+        limit_barge_rms: false,
+        limit_barge_hold: false,
+        limit_play_buffer: false,
+        limit_unanswered_wake: false,
+        limit_utterance: false,
+        limit_silent_session: false,
       },
     }), "Все ограничения отключены");
   }
@@ -574,6 +646,12 @@
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
     "Меньше ложных срабатываний, но отклик на полсекунды позже.")}
+  {@render toggle("Убирать заминки из речи («эээ», «м-м-м»)", "stt_strip_fillers", settings.stt_strip_fillers !== false,
+    (value) => saveToggle("stt_strip_fillers", value, "Очистка заминок включена", "Дословная запись речи включена"),
+    "Убирает протянутые «эээ», «м-м-м» и повторы при распознавании речи.")}
+  {@render toggle("Игнорировать фоновые пометки («(шум)», «(вздох)»)", "stt_strip_events", settings.stt_strip_events !== false,
+    (value) => saveToggle("stt_strip_events", value, "Фоновые пометки скрыты", "Фоновые пометки передаются в текст"),
+    "Отключает передачу служебных пометок кашля, шума, музыки и щелчков от сервиса распознавания.")}
   {#each ranges as range (range.key)}
     <div class="f">
       <label for={"speaker-" + range.key}>{range.label}</label>
@@ -592,6 +670,15 @@
   {@render toggle("Отвечать и прерываться только на записанный голос", "bio_filter", !!settings.bio_filter,
     (value) => saveToggle("bio_filter", value, "Фильтр по образцу голоса включён", "Фильтр по образцу голоса выключен"),
     "Когда включено «Узнавать по голосу» и записан ваш образец, колонка игнорирует чужие голоса, звуки из видео и случайный шум при активации и во время длинных ответов.")}
+  <div class="f" class:off={!settings.bio_enabled || !settings.bio_filter}>
+    <label for="bio-filter-thr">Порог отсечки чужих голосов и шума</label>
+    <SettingRange id="bio-filter-thr" label="Порог отсечки чужих голосов и шума" min={45} max={95} step={1}
+      value={settings.bio_filter_threshold ?? 68}
+      format={(v) => `${v}%`}
+      disabled={!settings.bio_enabled || !settings.bio_filter || pending.has("bio_filter_threshold")}
+      onchange={(v) => save("bio_filter_threshold", () => ({ bio_filter_threshold: v }), "Порог фильтрации голоса сохранён")} />
+    <small>Минимальное сходство с записанным образцом голоса для активации и перебивания. Выше - строже отсекает посторонние звуки, ниже - легче срабатывает издалека.</small>
+  </div>
   <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
 {/snippet}
 
@@ -773,6 +860,12 @@
   {#each audioGuardRanges as r (r.key)}
     {@render limitItem(r)}
   {/each}
+{/snippet}
+
+{#snippet limitPlaybackFields()}
+  {#each playbackLimitRanges as r (r.key)}
+    {@render limitItem(r)}
+  {/each}
   <div class="f">
     <label for="limits-disable-all">Быстрое управление</label>
     <span class="ctl">
@@ -824,7 +917,8 @@
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="limits"}
   {@render settingSection("Цепочки и инструменты", "Лимиты шагов, времени ожидания и памяти скриншотов", limitStepFields)}
-  {@render settingSection("Защита микрофона от эха и помех", "Пороги отсечения собственной речи колонки и коротких бытовых звуков", limitAudioFields)}
+  {@render settingSection("Защита микрофона, VAD и перебивания", "Пороги отсечения эха динамика, щелчков и ложных перебиваний", limitAudioFields)}
+  {@render settingSection("Воспроизведение и сессия", "Окно буфера динамика для длинных ответов и закрытие зависших сессий", limitPlaybackFields)}
 {:else if section==="system"}
   {#if supportsBattery && battery?.present}
     {@render settingSection("Аккумулятор", "", batteryFields)}

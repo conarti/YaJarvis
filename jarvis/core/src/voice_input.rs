@@ -99,7 +99,19 @@ impl DoubleTalkDetector {
     }
 
     /// Возвращает `true` один раз на фронте подтверждённой речи пользователя поверх ответа колонки.
+    #[cfg(test)]
     pub(super) fn observe(&mut self, clean: &[i16], human: bool, stats: CaptureStats) -> bool {
+        self.observe_with_limits(clean, human, stats, Some(260.0), Some(700))
+    }
+
+    pub(super) fn observe_with_limits(
+        &mut self,
+        clean: &[i16],
+        human: bool,
+        stats: CaptureStats,
+        min_in_rms: Option<f32>,
+        hold_ms: Option<u64>,
+    ) -> bool {
         if clean.is_empty() {
             return false;
         }
@@ -110,27 +122,30 @@ impl DoubleTalkDetector {
         self.last_delay_ms = stats.delay_ms;
 
         if self.triggered {
-            let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
-            let hold_thr = if low_erle {
-                (self.floor * 3.0).max(210.0)
-            } else {
-                (self.floor * 2.4).max(85.0)
-            };
-            if rms(clean) > hold_thr {
-                self.quiet_samples = 0;
-            } else {
-                self.quiet_samples += clean.len();
-                /* Закрываем шлюз обратно после окончания реплики поверх ответа, чтобы остаток эха не мешал VAD завершить фразу */
-                if self.quiet_samples >= RATE * 700 / 1000 {
-                    self.triggered = false;
+            if let Some(ms) = hold_ms {
+                let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
+                let hold_thr = if low_erle {
+                    let base = min_in_rms.map_or(110.0, |v| f64::from(v) * 0.8);
+                    (self.floor * 3.0).max(base)
+                } else {
+                    (self.floor * 2.4).max(85.0)
+                };
+                if rms(clean) > hold_thr {
                     self.quiet_samples = 0;
-                    self.frames.clear();
-                    self.samples = 0;
+                } else {
+                    self.quiet_samples += clean.len();
+                    if self.quiet_samples >= RATE * ms as usize / 1000 {
+                        self.triggered = false;
+                        self.quiet_samples = 0;
+                        self.frames.clear();
+                        self.samples = 0;
+                    }
                 }
             }
             return false;
         }
 
+        let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
         for chunk in clean.chunks(RATE / 100) {
             let n = chunk.len();
             let expired = (self.recent.len() + n).saturating_sub(RATE / 50);
@@ -138,14 +153,18 @@ impl DoubleTalkDetector {
             self.recent.extend_from_slice(chunk);
 
             let level = rms(chunk);
-            let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
             let mut threshold = if human {
                 (self.floor * 2.5).max(75.0)
             } else {
                 (self.floor * 3.2).max(115.0)
             };
-            if low_erle {
-                threshold = threshold.max(if human { 220.0 } else { 360.0 });
+            if low_erle && let Some(min_in) = min_in_rms {
+                let min_in = f64::from(min_in);
+                threshold = threshold.max(if human {
+                    (min_in * 0.85).max(75.0)
+                } else {
+                    (min_in * 1.38).max(115.0)
+                });
             }
             let active = level > threshold;
             let pulse = active && voiced(&self.recent);
@@ -174,15 +193,19 @@ impl DoubleTalkDetector {
         }
         let ms = RATE / 1000;
         let clean_rms = rms(clean);
-        let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
         let strong_unvoiced = (!stats.echo_active || (stats.converged && stats.erle_db >= 10.0))
             && sound >= 100 * ms
             && clean_rms >= (self.floor * 7.0).max(450.0);
-        let confirmed = if low_erle {
-            /* При слабом ERLE требуем реальный уровень сигнала на входе, чтобы остаток эха ~30..150 не открывал ввод */
-            stats.in_rms >= 260.0
-                && ((human && voice >= 80 * ms && sound >= 110 * ms && clean_rms >= (self.floor * 4.5).max(300.0))
-                    || (voice >= 110 * ms && sound >= 140 * ms && clean_rms >= (self.floor * 6.5).max(480.0)))
+        let confirmed = if low_erle && let Some(min_in) = min_in_rms {
+            let min_in_f = f64::from(min_in);
+            stats.in_rms >= min_in
+                && ((human
+                    && voice >= 80 * ms
+                    && sound >= 110 * ms
+                    && clean_rms >= (self.floor * 4.5).max(min_in_f * 1.15))
+                    || (voice >= 110 * ms
+                        && sound >= 140 * ms
+                        && clean_rms >= (self.floor * 6.5).max(min_in_f * 1.85)))
         } else if human {
             (voice >= 40 * ms && sound >= 60 * ms)
                 || (voice >= 30 * ms && sound >= 80 * ms)

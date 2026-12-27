@@ -93,6 +93,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "offline_home_commands",
         "bio_enabled",
         "bio_filter",
+        "bio_filter_threshold",
+        "stt_strip_fillers",
+        "stt_strip_events",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
@@ -130,6 +133,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 }
                 out[k][id] = value.clone();
             }
+        } else if k == "bio_filter_threshold" {
+            let x = v.as_f64().ok_or_else(|| invalid("Порог фильтрации голоса должен быть числом"))?;
+            if !(45.0..=95.0).contains(&x) {
+                return Err(invalid("Порог фильтрации голоса - от 45 до 95"));
+            }
+            out[k] = x.into();
         } else if ["vpn", "home_use"].contains(&k.as_str()) {
             let map = v
                 .as_object()
@@ -235,12 +244,18 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             for (lk, lv) in obj {
                 match lk.as_str() {
                     "limit_tool_steps" | "limit_llm_timeout" | "limit_tool_timeout" | "limit_media_timeout"
-                    | "limit_tool_images" | "limit_screencast" | "limit_echo_tail" | "limit_min_speech" => {
+                    | "limit_tool_images" | "limit_screencast" | "limit_echo_tail" | "limit_min_speech"
+                    | "limit_click_filter" | "limit_barge_rms" | "limit_barge_hold"
+                    | "limit_play_buffer" | "limit_silent_session"
+                    | "limit_unanswered_wake" | "limit_utterance" => {
                         let b = lv.as_bool().ok_or_else(|| invalid(format!("limits.{lk} должен быть true/false")))?;
                         out[k][lk] = b.into();
                     }
                     "max_tool_steps" | "llm_timeout_s" | "tool_timeout_s" | "media_timeout_s"
-                    | "keep_tool_images" | "screencast_max_s" | "echo_tail_ms" | "min_speech_ms" => {
+                    | "keep_tool_images" | "screencast_max_s" | "echo_tail_ms" | "min_speech_ms"
+                    | "click_rms_min" | "barge_in_rms" | "barge_hold_ms"
+                    | "play_buffer_ms" | "silent_session_s"
+                    | "unanswered_wake_s" | "max_utterance_s" => {
                         let n = lv.as_i64().ok_or_else(|| invalid(format!("limits.{lk} должен быть целым числом")))?;
                         out[k][lk] = n.into();
                     }

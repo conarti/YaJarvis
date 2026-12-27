@@ -267,6 +267,27 @@ pub struct LimitsSettings {
     #[serde(default = "default_true")]
     pub limit_min_speech: bool,
     pub min_speech_ms: i64,
+    #[serde(default = "default_true")]
+    pub limit_click_filter: bool,
+    pub click_rms_min: i64,
+    #[serde(default = "default_true")]
+    pub limit_barge_rms: bool,
+    pub barge_in_rms: i64,
+    #[serde(default = "default_true")]
+    pub limit_barge_hold: bool,
+    pub barge_hold_ms: i64,
+    #[serde(default = "default_true")]
+    pub limit_play_buffer: bool,
+    pub play_buffer_ms: i64,
+    #[serde(default = "default_true")]
+    pub limit_silent_session: bool,
+    pub silent_session_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_unanswered_wake: bool,
+    pub unanswered_wake_s: i64,
+    #[serde(default = "default_true")]
+    pub limit_utterance: bool,
+    pub max_utterance_s: i64,
 }
 
 impl Default for LimitsSettings {
@@ -288,6 +309,20 @@ impl Default for LimitsSettings {
             echo_tail_ms: 220,
             limit_min_speech: true,
             min_speech_ms: 100,
+            limit_click_filter: true,
+            click_rms_min: 180,
+            limit_barge_rms: true,
+            barge_in_rms: 260,
+            limit_barge_hold: true,
+            barge_hold_ms: 700,
+            limit_play_buffer: true,
+            play_buffer_ms: 2500,
+            limit_silent_session: true,
+            silent_session_s: 45,
+            limit_unanswered_wake: true,
+            unanswered_wake_s: 25,
+            limit_utterance: true,
+            max_utterance_s: 45,
         }
     }
 }
@@ -302,6 +337,13 @@ impl LimitsSettings {
         self.screencast_max_s = self.screencast_max_s.clamp(10, 300);
         self.echo_tail_ms = self.echo_tail_ms.clamp(0, 1200);
         self.min_speech_ms = self.min_speech_ms.clamp(40, 400);
+        self.click_rms_min = self.click_rms_min.clamp(60, 600);
+        self.barge_in_rms = self.barge_in_rms.clamp(80, 800);
+        self.barge_hold_ms = self.barge_hold_ms.clamp(200, 2500);
+        self.play_buffer_ms = self.play_buffer_ms.clamp(500, 15_000);
+        self.silent_session_s = self.silent_session_s.clamp(10, 300);
+        self.unanswered_wake_s = self.unanswered_wake_s.clamp(5, 180);
+        self.max_utterance_s = self.max_utterance_s.clamp(10, 180);
         self
     }
 
@@ -363,6 +405,45 @@ impl LimitsSettings {
         } else {
             1
         }
+    }
+
+    pub fn effective_click_rms_min(self) -> Option<f64> {
+        self.limit_click_filter.then(|| self.click_rms_min.clamp(60, 600) as f64)
+    }
+
+    pub fn effective_barge_in_rms(self) -> Option<f32> {
+        self.limit_barge_rms.then(|| self.barge_in_rms.clamp(80, 800) as f32)
+    }
+
+    pub fn effective_barge_hold_ms(self) -> Option<u64> {
+        self.limit_barge_hold.then(|| self.barge_hold_ms.clamp(200, 2500) as u64)
+    }
+
+    pub fn effective_play_buffer(self) -> Option<std::time::Duration> {
+        self.limit_play_buffer
+            .then(|| std::time::Duration::from_millis(self.play_buffer_ms.clamp(500, 15_000) as u64))
+    }
+
+    pub fn effective_silent_session(self) -> std::time::Duration {
+        if self.limit_silent_session {
+            std::time::Duration::from_secs(self.silent_session_s.clamp(10, 300) as u64)
+        } else {
+            std::time::Duration::from_secs(3600)
+        }
+    }
+
+    pub fn effective_unanswered_wake(self) -> Option<std::time::Duration> {
+        self.limit_unanswered_wake
+            .then(|| std::time::Duration::from_secs(self.unanswered_wake_s.clamp(5, 180) as u64))
+    }
+
+    pub fn effective_max_utterance_samples(self) -> usize {
+        let secs = if self.limit_utterance {
+            self.max_utterance_s.clamp(10, 180) as usize
+        } else {
+            180
+        };
+        16000 * secs
     }
 }
 
@@ -838,6 +919,7 @@ pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
 pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
+fn default_bio_filter_threshold() -> f64 { 68.0 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -1000,6 +1082,12 @@ pub struct Settings {
     pub bio_enabled: bool,
     #[serde(default)]
     pub bio_filter: bool,
+    #[serde(default = "default_bio_filter_threshold")]
+    pub bio_filter_threshold: f64,
+    #[serde(default = "default_true")]
+    pub stt_strip_fillers: bool,
+    #[serde(default = "default_true")]
+    pub stt_strip_events: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
     pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
@@ -1151,6 +1239,9 @@ impl Default for Settings {
             offline_home_commands: false,
             bio_enabled: false,
             bio_filter: false,
+            bio_filter_threshold: default_bio_filter_threshold(),
+            stt_strip_fillers: true,
+            stt_strip_events: true,
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
@@ -1496,6 +1587,8 @@ struct Hot {
     train_voice_review: AtomicBool,
     train_limit_mb: AtomicI64,
     echo_tail_ms: AtomicI64,
+    barge_in_rms: AtomicI64,
+    barge_hold_ms: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
 }
@@ -1520,6 +1613,8 @@ impl Hot {
             train_voice_review: AtomicBool::new(s.train_voice_review),
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             echo_tail_ms: AtomicI64::new(s.limits.clamped().effective_echo_tail_ms() as i64),
+            barge_in_rms: AtomicI64::new(s.limits.clamped().effective_barge_in_rms().map_or(0, |v| v as i64)),
+            barge_hold_ms: AtomicI64::new(s.limits.clamped().effective_barge_hold_ms().map_or(0, |v| v as i64)),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
         }
@@ -1538,7 +1633,10 @@ impl Hot {
         self.train_mode.store(s.train_mode, Ordering::Relaxed);
         self.train_voice_review.store(s.train_voice_review, Ordering::Relaxed);
         self.train_limit_mb.store(s.train_limit_mb, Ordering::Relaxed);
-        self.echo_tail_ms.store(s.limits.clamped().effective_echo_tail_ms() as i64, Ordering::Relaxed);
+        let lim = s.limits.clamped();
+        self.echo_tail_ms.store(lim.effective_echo_tail_ms() as i64, Ordering::Relaxed);
+        self.barge_in_rms.store(lim.effective_barge_in_rms().map_or(0, |v| v as i64), Ordering::Relaxed);
+        self.barge_hold_ms.store(lim.effective_barge_hold_ms().map_or(0, |v| v as i64), Ordering::Relaxed);
         *self.tz.write().unwrap() = Self::parse_tz(&s.timezone);
     }
 }
@@ -1597,6 +1695,14 @@ impl Store {
     pub fn train_voice_review(&self) -> bool { self.hot.train_voice_review.load(Ordering::Relaxed) }
     pub fn train_limit_mb(&self) -> i64 { self.hot.train_limit_mb.load(Ordering::Relaxed) }
     pub fn echo_tail_ms(&self) -> u64 { self.hot.echo_tail_ms.load(Ordering::Relaxed).clamp(0, 1200) as u64 }
+    pub fn barge_in_rms(&self) -> Option<f32> {
+        let v = self.hot.barge_in_rms.load(Ordering::Relaxed);
+        (v > 0).then(|| v.clamp(80, 800) as f32)
+    }
+    pub fn barge_hold_ms(&self) -> Option<u64> {
+        let v = self.hot.barge_hold_ms.load(Ordering::Relaxed);
+        (v > 0).then(|| v.clamp(200, 2500) as u64)
+    }
     pub fn timezone(&self) -> jiff::tz::TimeZone { self.hot.tz.read().unwrap().clone() }
     pub fn now(&self) -> jiff::Zoned { jiff::Timestamp::now().to_zoned(self.timezone()) }
     pub fn is_night(&self) -> bool {

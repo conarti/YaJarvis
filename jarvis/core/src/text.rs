@@ -417,11 +417,11 @@ impl Engine {
                 }
                 SttProvider::OpenAi => {
                     let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
-                    ("openai", stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, m, lang).await)
+                    ("openai", stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, m, lang, s.stt_strip_events, s.stt_strip_fillers).await)
                 }
                 SttProvider::ElevenLabs => {
                     let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
-                    ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang).await)
+                    ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang, s.stt_strip_events, s.stt_strip_fillers).await)
                 }
                 SttProvider::Gemini => {
                     let configured = if is_primary && p.is_classic() {
@@ -488,6 +488,8 @@ async fn stt_cloud(
     format: &str,
     configured_model: &str,
     language: Option<&str>,
+    strip_events: bool,
+    strip_fillers: bool,
 ) -> Result<String, String> {
     let model = crate::settings::batch_stt_model(id, configured_model);
     let response = host
@@ -500,20 +502,23 @@ async fn stt_cloud(
                 "model": model,
                 "format": format,
                 "language": language.unwrap_or(""),
-                "audio": audio_b64
+                "audio": audio_b64,
+                "strip_events": strip_events,
+                "strip_fillers": strip_fillers
             }),
             Duration::from_secs(45),
         )
         .await?;
-    let text = response
+    let raw_text = response
         .as_str()
         .or_else(|| response["text"].as_str())
         .unwrap_or("")
         .trim();
+    let text = crate::classic_voice::clean_stt_transcript(raw_text, strip_events, strip_fillers);
     if text.is_empty() {
         Err("Речь не распознана".into())
     } else {
-        Ok(text.to_string())
+        Ok(text)
     }
 }
 
