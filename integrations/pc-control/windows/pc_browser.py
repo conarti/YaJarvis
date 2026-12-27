@@ -12,19 +12,39 @@ from typing import Any
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 SW_HIDE = 0
-SW_SHOWNOACTIVATE = 4
 
 BASE_DIR = Path(__file__).resolve().parent
 WORK_DIR = BASE_DIR / "browser-work"
 PROFILE_DIR = BASE_DIR / "browser-profile"
-CONFIG_FILE = WORK_DIR / "cli.config.json"
+HELIUM_CONFIG_FILE = WORK_DIR / "helium.config.json"
+EDGE_CONFIG_FILE = WORK_DIR / "edge.config.json"
 STATE_FILE = WORK_DIR / "imported-cookies.json"
 CLI_LOCK = threading.Lock()
 
+HELIUM_EXE = Path(r"C:\Program Files\imput\Helium\Application\chrome.exe")
+HELIUM_USER_DATA = Path(os.environ.get("LOCALAPPDATA", "")) / "imput" / "Helium" / "User Data"
+SESSION_NAME = "jarvis-pc"
 
-def _hide_jarvis_browser_windows_and_restore_focus(prev_hwnd: int) -> None:
-    """Прячет окно фонового профиля Edge с панели задач и возвращает фокус игре/активному окну."""
-    target_dir = str(PROFILE_DIR).lower()
+
+def _restore_foreground(prev_hwnd: int) -> None:
+    if prev_hwnd and user32.IsWindow(prev_hwnd):
+        cur = user32.GetForegroundWindow()
+        if cur != prev_hwnd:
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(cur, None) if cur else 0
+            target_tid = user32.GetWindowThreadProcessId(prev_hwnd, None)
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, fg_tid, True)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, target_tid, True)
+            user32.SetForegroundWindow(prev_hwnd)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
+def _hide_fallback_edge_windows() -> None:
     pids: set[int] = set()
     try:
         out = subprocess.check_output(
@@ -64,32 +84,6 @@ def _hide_jarvis_browser_windows_and_restore_focus(prev_hwnd: int) -> None:
 
         user32.EnumWindows(WNDENUMPROC(_cb), 0)
 
-    if prev_hwnd and user32.IsWindow(prev_hwnd):
-        cur = user32.GetForegroundWindow()
-        if cur != prev_hwnd:
-            cur_tid = kernel32.GetCurrentThreadId()
-            fg_tid = user32.GetWindowThreadProcessId(cur, None) if cur else 0
-            target_tid = user32.GetWindowThreadProcessId(prev_hwnd, None)
-            if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, fg_tid, True)
-            if target_tid and target_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, target_tid, True)
-            user32.SetForegroundWindow(prev_hwnd)
-            if target_tid and target_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, target_tid, False)
-            if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, fg_tid, False)
-
-
-def _clean_env() -> dict[str, str]:
-    env = dict(os.environ)
-    # Игнорируем глобальные переменные Playwright Extension от других инструментов,
-    # чтобы фоновый браузер запускался автономно и не ждал расширения в чужом окне.
-    for key in list(env.keys()):
-        if key.startswith("PLAYWRIGHT_MCP_"):
-            env.pop(key, None)
-    return env
-
 
 def _pw_bin() -> str:
     for cand in ("playwright-cli.cmd", "playwright-cli"):
@@ -102,31 +96,18 @@ def _pw_bin() -> str:
     raise RuntimeError("playwright-cli не найден на ПК.")
 
 
-def _write_config(offscreen: bool = True) -> None:
+def _run_cli(args: list[str], timeout: float = 35.0, keep_extension_env: bool = True) -> tuple[int, str]:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
-    args = ["--window-size=1440,900", "--disable-blink-features=AutomationControlled"]
-    if offscreen:
-        args.insert(0, "--window-position=-32000,-32000")
-    cfg = {
-        "browser": {
-            "browserName": "chromium",
-            "launchOptions": {
-                "channel": "msedge",
-                "headless": False,
-                "args": args,
-            },
-        }
-    }
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-
-
-def _run_cli(args: list[str], timeout: float = 35.0) -> tuple[int, str]:
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    if not keep_extension_env:
+        for key in list(env.keys()):
+            if key.startswith("PLAYWRIGHT_MCP_"):
+                env.pop(key, None)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     res = subprocess.run(
-        [_pw_bin(), "-s=jarvis-pc", *args],
+        [_pw_bin(), f"-s={SESSION_NAME}", *args],
         cwd=str(WORK_DIR),
-        env=_clean_env(),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -139,35 +120,113 @@ def _run_cli(args: list[str], timeout: float = 35.0) -> tuple[int, str]:
     return res.returncode, "\n".join(lines).strip()
 
 
-def _ensure_open(visible_login: bool = False) -> None:
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+def _run_raw_cli(args: list[str], timeout: float = 35.0, keep_extension_env: bool = True) -> tuple[int, str]:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    if not keep_extension_env:
+        for key in list(env.keys()):
+            if key.startswith("PLAYWRIGHT_MCP_"):
+                env.pop(key, None)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(
+        [_pw_bin(), *args],
+        cwd=str(WORK_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+    out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+    lines = [ln for ln in out.splitlines() if not ln.startswith(("╔", "║", "╚"))]
+    return res.returncode, "\n".join(lines).strip()
+
+
+def _helium_extension_ready() -> bool:
+    token = (os.environ.get("PLAYWRIGHT_MCP_EXTENSION_TOKEN") or "").strip()
+    return bool(token) and HELIUM_EXE.exists() and HELIUM_USER_DATA.exists()
+
+
+def _ensure_open() -> str:
+    """Подключается к фоновой вкладке основного браузера Helium (с живой авторизацией хозяина),
+    а если он недоступен - поднимает скрытый профиль Edge."""
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
     rc, lst = _run_cli(["list"], timeout=10.0)
-    running = rc == 0 and "jarvis-pc" in lst and "(no browsers)" not in lst
-    if visible_login and running:
-        _run_cli(["close"], timeout=10.0)
-        running = False
-    if running:
-        return
-    prev_hwnd = int(user32.GetForegroundWindow() or 0) if not visible_login else 0
-    _write_config(offscreen=not visible_login)
-    rc, out = _run_cli(
+    if rc == 0 and SESSION_NAME in lst and "(no browsers)" not in lst:
+        return "Helium (живая сессия хозяина)" if "extension" in lst.lower() or _helium_extension_ready() else "Edge (фоновый профиль)"
+
+    prev_hwnd = int(user32.GetForegroundWindow() or 0)
+
+    if _helium_extension_ready():
+        cfg = {
+            "extension": True,
+            "background": True,
+            "browser": {
+                "browserName": "chromium",
+                "userDataDir": str(HELIUM_USER_DATA),
+                "launchOptions": {
+                    "executablePath": str(HELIUM_EXE),
+                },
+            },
+        }
+        HELIUM_CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        arc, _ = _run_raw_cli(
+            [
+                "attach",
+                "--extension=chrome",
+                f"--session={SESSION_NAME}",
+                "--session-color=cyan",
+                f"--config={HELIUM_CONFIG_FILE}",
+            ],
+            timeout=25.0,
+            keep_extension_env=True,
+        )
+        _restore_foreground(prev_hwnd)
+        if arc == 0:
+            trc, _ = _run_cli(["tab-list"], timeout=12.0, keep_extension_env=True)
+            _restore_foreground(prev_hwnd)
+            if trc == 0:
+                return "Helium (живая сессия хозяина)"
+
+    # Фоллбэк: скрытый профиль Edge, если Helium закрыт и не удалось подключиться к расширению
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    edge_cfg = {
+        "browser": {
+            "browserName": "chromium",
+            "launchOptions": {
+                "channel": "msedge",
+                "headless": False,
+                "args": [
+                    "--window-position=-32000,-32000",
+                    "--window-size=1440,900",
+                    "--disable-blink-features=AutomationControlled",
+                ],
+            },
+        }
+    }
+    EDGE_CONFIG_FILE.write_text(json.dumps(edge_cfg, indent=2), encoding="utf-8")
+    orc, out = _run_cli(
         [
             "open",
             "about:blank",
             "--browser=msedge",
             "--headed",
             f"--profile={PROFILE_DIR}",
-            f"--config={CONFIG_FILE}",
+            f"--config={EDGE_CONFIG_FILE}",
             "--idle-timeout=1800000",
         ],
         timeout=30.0,
+        keep_extension_env=False,
     )
-    if not visible_login:
-        _hide_jarvis_browser_windows_and_restore_focus(prev_hwnd)
-    if rc != 0:
-        raise RuntimeError(f"Не удалось открыть фоновый браузер на ПК: {out}")
+    _hide_fallback_edge_windows()
+    _restore_foreground(prev_hwnd)
+    if orc != 0:
+        raise RuntimeError(f"Не удалось открыть браузер на ПК: {out}")
     if STATE_FILE.exists():
-        _run_cli(["state-load", str(STATE_FILE)], timeout=15.0)
+        _run_cli(["state-load", str(STATE_FILE)], timeout=15.0, keep_extension_env=False)
+    return "Edge (фоновый профиль)"
 
 
 def _read_latest_snapshot(cli_output: str, max_chars: int, find_query: str = "") -> str:
@@ -226,23 +285,24 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
         max_chars = max(1000, min(16000, int(payload.get("max_chars") or 6000)))
 
         if action == "close":
-            _run_cli(["close"], timeout=10.0)
-            return {"result": "Фоновая сессия браузера на ПК закрыта."}
+            _run_cli(["detach"], timeout=8.0)
+            _run_cli(["close"], timeout=8.0, keep_extension_env=False)
+            return {"result": "Фоновая сессия браузера на ПК отключена."}
 
         if action == "login_window":
-            target = url if url else "https://google.com"
+            mode = _ensure_open()
+            target = url if url else "https://www.pathofexile.com/trade2"
             if not target.startswith(("http://", "https://")):
                 target = "https://" + target
-            _ensure_open(visible_login=True)
             _run_cli(["goto", target], timeout=25.0)
             return {
                 "result": (
-                    f"Открыл видимое окно профиля Джарвиса на ПК ({target}). "
-                    "Войди в нужный аккаунт и закрой окно - сессия сохранится для фоновой работы."
+                    f"Подключён напрямую к основному браузеру ({mode}) и открыл {target} в фоновой группе вкладок Джарвиса. "
+                    "Там уже действует твоя живая авторизация!"
                 )
             }
 
-        _ensure_open(visible_login=False)
+        mode_label = _ensure_open()
 
         if action == "current_url":
             rc, cur = _run_cli(["--raw", "eval", "location.href"], timeout=8.0)
@@ -256,12 +316,16 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
                 url = "https://" + url
             cmd = ["tab-new", url] if payload.get("new_tab") else ["goto", url]
             rc, out = _run_cli(cmd, timeout=30.0)
-            if rc == 0 and payload.get("settle_ms", 900):
-                wait_s = max(0.0, min(5.0, float(payload.get("settle_ms", 900)) / 1000.0))
+            if rc == 0 and payload.get("settle_ms", 1000):
+                wait_s = max(0.0, min(5.0, float(payload.get("settle_ms", 1000)) / 1000.0))
                 if wait_s > 0:
                     time.sleep(wait_s)
                     _, out = _run_cli(["snapshot"], timeout=15.0)
         elif action == "snapshot":
+            if payload.get("tab_index") is not None:
+                idx = int(payload["tab_index"])
+                if idx >= 0:
+                    _run_cli(["tab-select", str(idx)], timeout=8.0)
             args = ["snapshot"]
             if payload.get("depth"):
                 args.append(f"--depth={int(payload['depth'])}")
@@ -348,7 +412,7 @@ def handle_pc_browser(payload: dict[str, Any]) -> dict[str, Any]:
         snap_text = _read_latest_snapshot(out, max_chars=max_chars, find_query=find_text)
         raw_head = out.split("### Snapshot", 1)[0] if "### Snapshot" in out else out
         header_lines = [ln for ln in raw_head.splitlines() if not ln.startswith("- [Snapshot](") and not ln.startswith("[Snapshot](")]
-        parts: list[str] = ["(Фоновый браузер на домашнем ПК)"]
+        parts: list[str] = [f"({mode_label})"]
         if header_lines:
             parts.append("\n".join(header_lines).strip())
         if snap_text:
@@ -378,8 +442,8 @@ def handle_pc_import_cookies(payload: dict[str, Any]) -> dict[str, Any]:
         WORK_DIR.mkdir(parents=True, exist_ok=True)
         state = {"cookies": cookies, "origins": payload.get("origins") if isinstance(payload.get("origins"), list) else []}
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        _ensure_open(visible_login=False)
+        mode = _ensure_open()
         rc, out = _run_cli(["state-load", str(STATE_FILE)], timeout=20.0)
         if rc != 0:
-            raise RuntimeError(f"state-load: {out}")
+            raise RuntimeError(f"state-load ({mode}): {out}")
         return {"ok": True, "imported": len(cookies)}
