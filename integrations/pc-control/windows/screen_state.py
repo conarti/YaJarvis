@@ -224,13 +224,13 @@ def capture_state(scope: str = "monitor", prefix_note: str = "") -> dict[str, An
         except Exception:
             pass
 
-        max_w = 1280
+        max_w = 1920
         if img.width > max_w:
             new_h = max(1, int(round(img.height * (max_w / float(img.width)))))
-            img = img.resize((max_w, new_h), Image.Resampling.BILINEAR)
+            img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=72, optimize=True)
+        img.save(buf, format="JPEG", quality=84, optimize=True)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
         elements, elem_lines = _collect_interactive(top, chosen)

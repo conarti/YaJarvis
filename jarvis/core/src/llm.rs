@@ -40,7 +40,7 @@ fn prune_old_gemini_tool_images(contents: &mut [Value], keep: usize) {
     }
 }
 
-fn prune_old_openai_tool_images(input: &mut [Value], keep: usize) {
+pub(crate) fn prune_old_openai_tool_images(input: &mut [Value], keep: usize) {
     let mut seen = 0usize;
     for item in input.iter_mut().rev() {
         if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
@@ -390,7 +390,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                     let output = match media {
                         Some((mime, data)) => json!([
                             {"type": "input_text", "text": result},
-                            {"type": "input_image", "image_url": format!("data:{mime};base64,{data}")}
+                            {"type": "input_image", "detail": "high", "image_url": format!("data:{mime};base64,{data}")}
                         ]),
                         None => Value::String(result),
                     };

@@ -748,7 +748,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
             // В классическом режиме локальный разбор уже отработал до модели.
             let taken = if p.is_classic() { None } else { tools.taken_by_speaker(name, args).await };
             let by_speaker = taken.is_some();
-            let result = match taken {
+            let raw_result = match taken {
                 Some(reply) => reply,
                 None => match tokio::time::timeout(Duration::from_secs(limit), tools.call(name, args)).await {
                     Ok(result) => result,
@@ -760,20 +760,35 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
                     }
                 },
             };
+            let (result, media) = crate::gemini::split_tool_media(&raw_result);
             if !by_speaker {
                 executed.push(result.clone());
             }
             match direct_reply(text, name, args, &result) {
-                Some(reply) if direct_ok => direct.push(reply),
+                Some(reply) if direct_ok && media.is_none() => direct.push(reply),
                 _ => direct_ok = false,
             }
             music_turn.observe_tool(name, args, &result);
             if name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(BrainReply { text: String::new(), close_dialog: false });
             }
-            log::info!("подписка: {name}({args}) → {result}");
+            log::info!(
+                "подписка: {name}({args}) → {}{}",
+                crate::plugins::clip(&result, 220),
+                if media.is_some() { " [+снимок]" } else { "" }
+            );
             if full_output.is_none(){input.push(json!({"type": "function_call", "name": c["name"], "arguments": c["arguments"], "call_id": c["call_id"]}));}
-            input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": result}));
+            let output = match media {
+                Some((mime, data)) => json!([
+                    {"type": "input_text", "text": result},
+                    {"type": "input_image", "image_url": format!("data:{mime};base64,{data}")}
+                ]),
+                None => Value::String(result),
+            };
+            input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": output}));
+        }
+        if let Some(keep) = tools.store.with(|s| s.limits.clamped().effective_keep_images()) {
+            crate::llm::prune_old_openai_tool_images(&mut input, keep);
         }
         // Команда выполнена, инструмент уже вернул готовую короткую фразу: второй круг к модели только пересказал бы её (+2–4 с).
         if direct_ok && !direct.is_empty() {
