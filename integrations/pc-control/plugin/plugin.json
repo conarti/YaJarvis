@@ -1,0 +1,42 @@
+{
+  "id": "pc-control",
+  "name": "Экран и управление ПК",
+  "version": "1.0.3",
+  "description": "Прямой осмотр экрана Windows и управление окнами, мышью и клавиатурой по локальной сети.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "assistant",
+  "icon": "search",
+  "min_core": "0.11.7",
+  "provides": ["tools", "commands"],
+  "permissions": ["tools", "commands", "network"],
+  "network_allow": ["192.168.0.0/24"],
+  "actions": [{"id": "ping", "label": "Проверить связь с ПК"}],
+  "settings": [
+    {
+      "key": "host",
+      "label": "IP-адрес Windows ПК",
+      "type": "text",
+      "default": "192.168.0.56"
+    },
+    {
+      "key": "port",
+      "label": "Порт сервиса",
+      "type": "number",
+      "default": 8765
+    },
+    {
+      "key": "token",
+      "label": "Токен доступа",
+      "type": "password",
+      "required": true
+    },
+    {
+      "key": "allow_control",
+      "label": "Разрешить управление (клики, ввод, окна)",
+      "type": "bool",
+      "default": true
+    }
+  ]
+}

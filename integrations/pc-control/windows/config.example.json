@@ -1,0 +1,5 @@
+{
+  "host": "0.0.0.0",
+  "port": 8765,
+  "token": "CHANGE_ME_TO_RANDOM_32_PLUS_CHAR_HEX_TOKEN"
+}

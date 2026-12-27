@@ -1,0 +1,407 @@
+import ctypes
+import os
+import subprocess
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+import uiautomation as auto
+
+from screen_state import STATE, capture_state, list_top_windows
+
+DANGEROUS_LABELS = (
+    "удалить",
+    "оплатить",
+    "купить",
+    "форматировать",
+    "сбросить",
+    "очистить корзину",
+    "delete",
+    "purchase",
+    "checkout",
+    "pay ",
+    "uninstall",
+    "format",
+)
+
+KEY_MAP = {
+    "enter": "{Enter}",
+    "return": "{Enter}",
+    "esc": "{Esc}",
+    "escape": "{Esc}",
+    "space": "{Space}",
+    "tab": "{Tab}",
+    "backspace": "{Back}",
+    "delete": "{Del}",
+    "del": "{Del}",
+    "up": "{Up}",
+    "down": "{Down}",
+    "left": "{Left}",
+    "right": "{Right}",
+    "home": "{Home}",
+    "end": "{End}",
+    "pageup": "{PgUp}",
+    "pagedown": "{PgDn}",
+    "pgup": "{PgUp}",
+    "pgdn": "{PgDn}",
+    "f1": "{F1}",
+    "f2": "{F2}",
+    "f3": "{F3}",
+    "f4": "{F4}",
+    "f5": "{F5}",
+    "f6": "{F6}",
+    "f7": "{F7}",
+    "f8": "{F8}",
+    "f9": "{F9}",
+    "f10": "{F10}",
+    "f11": "{F11}",
+    "f12": "{F12}",
+}
+
+MEDIA_KEYS = {
+    "play_pause": "{Media_Play_Pause}",
+    "next": "{Media_Next_Track}",
+    "prev": "{Media_Prev_Track}",
+    "mute": "{Volume_Mute}",
+    "vol_up": "{Volume_Up}",
+    "vol_down": "{Volume_Down}",
+}
+
+
+def _check_failsafe() -> None:
+    mx, my = auto.GetCursorPos()
+    if mx <= 3 and my <= 3:
+        raise RuntimeError("Аварийная остановка: курсор мыши находится в верхнем левом углу экрана (0, 0).")
+
+
+def _format_chord(chord: str) -> str:
+    parts = [p.strip().lower() for p in chord.replace("-", "+").split("+") if p.strip()]
+    if not parts:
+        raise ValueError("Пустое сочетание клавиш.")
+    mods = ""
+    main = parts[-1]
+    for m in parts[:-1]:
+        if m in ("ctrl", "control"):
+            mods += "{Ctrl}"
+        elif m == "alt":
+            mods += "{Alt}"
+        elif m == "shift":
+            mods += "{Shift}"
+        elif m in ("win", "windows", "super"):
+            mods += "{Win}"
+    key_token = KEY_MAP.get(main, main)
+    if len(key_token) == 1:
+        return f"{mods}{key_token}"
+    return f"{mods}{key_token}"
+
+
+def _window_pattern(ctrl: auto.Control) -> Any:
+    try:
+        getter = getattr(ctrl, "GetWindowPattern", None)
+        if callable(getter):
+            return getter()
+        return ctrl.GetPattern(auto.PatternId.WindowPattern)
+    except Exception:
+        return None
+
+
+def _is_desktop_shell(ctrl: auto.Control) -> bool:
+    cls = (ctrl.ClassName or "").strip().lower()
+    name = (ctrl.Name or "").strip().lower()
+    return cls in ("progman", "workerw", "shell_traywnd") or name == "рабочий стол"
+
+
+def _find_window(query: str) -> auto.Control | None:
+    q = query.strip().lower()
+    root = auto.GetRootControl()
+    if not q:
+        fg = auto.GetForegroundControl()
+        top = fg
+        while top:
+            parent = top.GetParentControl()
+            if not parent or parent.NativeWindowHandle == root.NativeWindowHandle:
+                break
+            top = parent
+        if top and not _is_desktop_shell(top):
+            return top
+        return None
+    for ctrl in root.GetChildren():
+        try:
+            if ctrl.IsOffscreen or _is_desktop_shell(ctrl):
+                continue
+            title = (ctrl.Name or "").strip()
+            cls = (ctrl.ClassName or "").strip()
+            if title and (q in title.lower() or q in cls.lower()):
+                return ctrl
+        except Exception:
+            continue
+    return None
+
+
+def _find_shortcut_or_app(target: str) -> str | None:
+    q = target.strip().lower()
+    roots = [
+        os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.expandvars(r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.expandvars(r"%USERPROFILE%\Desktop"),
+    ]
+    best: str | None = None
+    for root in roots:
+        p = Path(root)
+        if not p.exists():
+            continue
+        for item in p.rglob("*.lnk"):
+            stem = item.stem.lower()
+            if stem == q:
+                return str(item)
+            if q in stem and best is None:
+                best = str(item)
+    return best
+
+
+def run_quick_action(payload: dict[str, Any]) -> dict[str, Any]:
+    action = str(payload.get("action") or "").strip()
+    target = str(payload.get("target") or "").strip()
+    confirmed = bool(payload.get("confirmed"))
+
+    with auto.UIAutomationInitializerInThread():
+        if action == "list_windows":
+            wins = list_top_windows(limit=20)
+            if not wins:
+                return {"result": "Сейчас нет открытых видимых окон."}
+            names = ", ".join(f"«{w['title']}»" for w in wins)
+            return {"result": f"Открытые окна ({len(wins)}): {names}."}
+
+        _check_failsafe()
+
+        if action in ("focus_window", "minimize_window", "maximize_window", "close_window"):
+            ctrl = _find_window(target)
+            if not ctrl:
+                if not target:
+                    return {"result": "Сейчас активно только окно рабочего стола, открытого окна приложения нет."}
+                return {"result": f"Окно «{target}» не найдено."}
+            title = (ctrl.Name or target or "окно").strip()
+            hwnd = int(ctrl.NativeWindowHandle or 0)
+            wp = _window_pattern(ctrl)
+            user32 = ctypes.windll.user32
+            if action == "focus_window":
+                try:
+                    if wp and wp.WindowVisualState == auto.WindowVisualState.Minimized:
+                        wp.SetWindowVisualState(auto.WindowVisualState.Normal)
+                    elif hwnd and user32.IsIconic(hwnd):
+                        user32.ShowWindow(hwnd, 9)
+                except Exception:
+                    pass
+                try:
+                    ctrl.SetActive()
+                    ctrl.SetFocus()
+                except Exception:
+                    if hwnd:
+                        user32.SetForegroundWindow(hwnd)
+                return {"result": f"Переключил на окно «{title}»."}
+            if action == "minimize_window":
+                if wp:
+                    try:
+                        wp.SetWindowVisualState(auto.WindowVisualState.Minimized)
+                        return {"result": f"Свернул окно «{title}»."}
+                    except Exception:
+                        pass
+                if hwnd:
+                    user32.ShowWindow(hwnd, 6)
+                    return {"result": f"Свернул окно «{title}»."}
+                return {"result": f"Окно «{title}» не поддерживает сворачивание."}
+            if action == "maximize_window":
+                if wp:
+                    try:
+                        wp.SetWindowVisualState(auto.WindowVisualState.Maximized)
+                        return {"result": f"Развернул окно «{title}»."}
+                    except Exception:
+                        pass
+                if hwnd:
+                    user32.ShowWindow(hwnd, 3)
+                    return {"result": f"Развернул окно «{title}»."}
+                return {"result": f"Окно «{title}» не поддерживает разворачивание."}
+            if action == "close_window":
+                if wp:
+                    try:
+                        wp.Close()
+                        return {"result": f"Отправил запрос на закрытие окна «{title}»."}
+                    except Exception:
+                        pass
+                if hwnd:
+                    user32.PostMessageW(hwnd, 0x0010, 0, 0)
+                    return {"result": f"Отправил запрос на закрытие окна «{title}»."}
+                return {"result": f"Не удалось закрыть окно «{title}»."}
+
+        if action == "media":
+            cmd = target.lower() or "play_pause"
+            key = MEDIA_KEYS.get(cmd)
+            if not key:
+                return {"result": f"Неизвестная медиа-команда «{target}»."}
+            repeats = 3 if cmd in ("vol_up", "vol_down") else 1
+            for _ in range(repeats):
+                auto.SendKeys(key, waitTime=0.05)
+            return {"result": f"Выполнена медиа-команда: {cmd}."}
+
+        if action == "open_target":
+            if not target:
+                return {"result": "Укажи ссылку или название программы."}
+            if target.startswith("ms-settings:"):
+                os.startfile(target)
+                return {"result": f"Открыл раздел параметров Windows ({target})."}
+            if target.startswith(("http://", "https://", "steam://")):
+                webbrowser.open(target)
+                return {"result": f"Открыл ссылку {target}."}
+            lnk = _find_shortcut_or_app(target)
+            if lnk:
+                os.startfile(lnk)
+                return {"result": f"Запустил «{Path(lnk).stem}»."}
+            known = {
+                "блокнот": "notepad.exe",
+                "notepad": "notepad.exe",
+                "notepad.exe": "notepad.exe",
+                "проводник": "explorer.exe",
+                "explorer": "explorer.exe",
+                "explorer.exe": "explorer.exe",
+                "калькулятор": "calc.exe",
+                "calculator": "calc.exe",
+                "calc": "calc.exe",
+                "calc.exe": "calc.exe",
+                "paint": "mspaint.exe",
+                "mspaint": "mspaint.exe",
+                "mspaint.exe": "mspaint.exe",
+                "диспетчер задач": "taskmgr.exe",
+                "taskmgr": "taskmgr.exe",
+                "taskmgr.exe": "taskmgr.exe",
+            }.get(target.lower())
+            if known:
+                subprocess.Popen([known])
+                return {"result": f"Запустил {known}."}
+            return {"result": f"Ярлык приложения «{target}» не найден в меню Пуск или на Рабочем столе."}
+
+        if action == "power":
+            cmd = target.lower()
+            if cmd == "lock":
+                subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
+                return {"result": "Экран компьютера заблокирован."}
+            if cmd in ("sleep", "hibernate", "shutdown", "restart"):
+                labels = {
+                    "sleep": "перевод компьютера в спящий режим",
+                    "hibernate": "перевод компьютера в гибернацию",
+                    "shutdown": "выключение компьютера",
+                    "restart": "перезагрузку компьютера",
+                }
+                if not confirmed:
+                    return {
+                        "result": f"Требуется подтверждение: переспроси пользователя вслух, точно ли выполнить {labels[cmd]}, и после его согласия вызови quick_pc_action повторно с confirmed=true."
+                    }
+                if cmd == "sleep":
+                    def _enter_sleep() -> None:
+                        fn = ctypes.windll.powrprof.SetSuspendState
+                        fn.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ubyte]
+                        fn.restype = ctypes.c_ubyte
+                        fn(0, 0, 0)
+
+                    threading.Timer(1.0, _enter_sleep).start()
+                    return {"result": "Перевожу компьютер в спящий режим (пробуждение по сети остаётся активным)."}
+                if cmd == "hibernate":
+                    subprocess.Popen(["shutdown.exe", "/h"])
+                    return {"result": "Перевожу компьютер в гибернацию."}
+                if cmd == "shutdown":
+                    subprocess.Popen(["shutdown.exe", "/s", "/hybrid", "/t", "5"])
+                    return {"result": "Компьютер выключится через 5 секунд (гибридный режим с поддержкой быстрого запуска)."}
+                if cmd == "restart":
+                    subprocess.Popen(["shutdown.exe", "/r", "/t", "5"])
+                    return {"result": "Компьютер перезагрузится через 5 секунд."}
+            return {"result": f"Неизвестная команда питания «{target}»."}
+
+    return {"result": f"Неизвестное действие «{action}»."}
+
+
+def run_ui_action(payload: dict[str, Any]) -> dict[str, Any]:
+    action = str(payload.get("action") or "").strip()
+    confirmed = bool(payload.get("confirmed"))
+    elem_id = payload.get("element_id")
+    if elem_id is not None:
+        elem_id = int(elem_id)
+    nx = payload.get("x")
+    ny = payload.get("y")
+
+    with auto.UIAutomationInitializerInThread():
+        _check_failsafe()
+
+        note = ""
+        if action in ("click", "double_click", "right_click", "move"):
+            px, py, label = STATE.resolve_point(elem_id, nx, ny)
+            lower_label = label.lower()
+            if not confirmed and any(word in lower_label for word in DANGEROUS_LABELS):
+                return {
+                    "result": f"Требуется подтверждение: элемент {label} выглядит как потенциально опасное действие. Спроси устное согласие пользователя и повтори вызов с confirmed=true."
+                }
+            if action == "move":
+                auto.MoveTo(px, py, moveSpeed=2)
+                note = f"Переместил курсор на {label}."
+            elif action == "click":
+                auto.Click(px, py, waitTime=0.1)
+                note = f"Кликнул по {label}."
+            elif action == "double_click":
+                auto.DoubleClick(px, py, waitTime=0.1)
+                note = f"Двойной клик по {label}."
+            elif action == "right_click":
+                auto.RightClick(px, py, waitTime=0.1)
+                note = f"Правый клик по {label}."
+
+        elif action == "drag":
+            px1, py1, l1 = STATE.resolve_point(elem_id, nx, ny)
+            px2, py2, l2 = STATE.resolve_point(None, payload.get("to_x"), payload.get("to_y"))
+            auto.DragDrop(px1, py1, px2, py2, moveSpeed=1.5, waitTime=0.1)
+            note = f"Перетащил из {l1} в {l2}."
+
+        elif action == "scroll":
+            if elem_id is not None or (nx is not None and ny is not None):
+                px, py, _ = STATE.resolve_point(elem_id, nx, ny)
+                auto.MoveTo(px, py, moveSpeed=3)
+            delta = int(payload.get("scroll_delta") or 5)
+            steps = max(1, min(25, abs(delta)))
+            if delta >= 0:
+                auto.WheelDown(wheelTimes=steps, waitTime=0.05)
+                note = f"Прокрутил вниз ({steps})."
+            else:
+                auto.WheelUp(wheelTimes=steps, waitTime=0.05)
+                note = f"Прокрутил вверх ({steps})."
+
+        elif action == "type_text":
+            text = str(payload.get("text") or "")
+            if not text:
+                raise ValueError("Пустой текст для ввода.")
+            if elem_id is not None or (nx is not None and ny is not None):
+                px, py, _ = STATE.resolve_point(elem_id, nx, ny)
+                auto.Click(px, py, waitTime=0.1)
+            escaped = (
+                text.replace("{", "{{}")
+                .replace("}", "{}}")
+            )
+            auto.SendKeys(escaped, interval=0.01, waitTime=0.05)
+            if payload.get("press_enter"):
+                auto.SendKeys("{Enter}", waitTime=0.05)
+            note = f"Ввёл текст ({len(text)} симв.)."
+
+        elif action == "press_key":
+            chord = str(payload.get("key") or "").strip()
+            seq = _format_chord(chord)
+            auto.SendKeys(seq, waitTime=0.05)
+            note = f"Нажал клавишу {chord}."
+
+        elif action == "wait":
+            sec = float(payload.get("wait_sec") or 1.5)
+            sec = max(0.3, min(15.0, sec))
+            time.sleep(sec)
+            note = f"Подождал {sec:g} сек."
+
+        else:
+            raise ValueError(f"Неизвестное UI-действие «{action}».")
+
+    time.sleep(0.3)
+    return capture_state(scope="monitor", prefix_note=note)
