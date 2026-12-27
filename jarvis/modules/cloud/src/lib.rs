@@ -254,6 +254,10 @@ impl Provider {
                 let mut form = reqwest::multipart::Form::new()
                     .text(field, model.to_string())
                     .part("file", reqwest::multipart::Part::bytes(data).file_name(file_name).mime_str(mime).unwrap());
+                if self.id == "elevenlabs" {
+                    /* Отключаем теги фоновых звуков типа (шум) и (вздох), чтобы они не считались репликой пользователя */
+                    form = form.text("tag_audio_events", "false");
+                }
                 if let Some(language) = params["language"].as_str().filter(|s| !s.is_empty()) {
                     form = form.text(
                         if self.id == "openai" { "language" } else { "language_code" },

@@ -403,7 +403,8 @@ fn handoff_initial_audio(
     // Отклик слышен микрофоном без подавления эха, а без отклика первым идёт хвост «…арвис».
     // Если человек ещё не заговорил, ни то ни другое не должно считаться его фразой.
     let echo = match std::mem::take(&mut st.hold_echo) {
-        0 if heard_input => 0,
+        0 if heard_input && engine != "classic" => 0,
+        0 if heard_input => preroll_slice.len(),
         held => preroll_slice.len() + held,
     };
     if echo > 0 {
@@ -756,6 +757,11 @@ impl InputActivity {
         let min_sample = (75.0 / scale).max(20.0);
         let mut active = false;
         for frame in pcm.chunks(RATE / 50).filter(|frame| frame.len() >= RATE / 250) {
+            if frame.iter().all(|&v| v == 0) {
+                /* Искусственная тишина feed_silence во время речи динамика не должна опускать порог фона комнаты до минимума */
+                self.sustained = 0;
+                continue;
+            }
             let level = frame.iter().map(|v| u32::from(v.unsigned_abs())).sum::<u32>() as f32 / frame.len() as f32;
             let level_threshold = (self.background * 1.8).max(min_level);
             let sample_threshold = (self.background * 2.2).max(min_sample) as u16;
@@ -766,16 +772,14 @@ impl InputActivity {
                 let rate = if level < self.background { 0.08 } else { 0.02 };
                 let step = (level - self.background).clamp(-self.background, self.background.max(12.0));
                 self.background = (self.background + step * rate).max(4.0);
-            } else if !listening {
+            } else {
                 // Не даём слову активации и короткой речи в комнате задирать фоновый порог,
                 // но если шум держится непрерывно >4 с (вентилятор/вытяжка), плавно подстраиваемся.
                 self.sustained = self.sustained.saturating_add(1);
                 if self.sustained > SUSTAINED_NOISE_FRAMES {
                     let step = (level - self.background).clamp(0.0, self.background.max(20.0));
-                    self.background += step * 0.02;
+                    self.background += step * if listening { 0.015 } else { 0.02 };
                 }
-            } else {
-                self.sustained = 0;
             }
             active |= speech;
         }
@@ -1678,6 +1682,7 @@ impl Engine {
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
                 let mut onset_preroll: VecDeque<i16> = VecDeque::with_capacity(RATE * 240 / 1000 + 640);
                 let mut last_muted_at: Option<Instant> = None;
+                let mut was_answer_sounding = false;
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -1775,6 +1780,7 @@ impl Engine {
                         late.clear();
                         onset_preroll.clear();
                         last_muted_at = None;
+                        was_answer_sounding = false;
                         last_render_gen = 0;
                         if let Some(s) = double_talk.reset() {
                             log::info!(
@@ -1792,6 +1798,10 @@ impl Engine {
                             && last_muted_at.is_some_and(|t| {
                                 Instant::now().saturating_duration_since(t) < Duration::from_millis(tail_ms)
                             }));
+                    if answer_sounding && !was_answer_sounding {
+                        *e.human_until.lock().unwrap() = None;
+                    }
+                    was_answer_sounding = answer_sounding;
                     let activity_pcm: &[i16] = if (live.is_some() || holding) && !mic_muted {
                         &clean
                     } else {
@@ -1999,15 +2009,16 @@ impl Engine {
                     let closing = live.as_ref().is_some_and(|session| {
                         session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
                     });
+                    let low_erle_playback = answer_sounding && (!proc_stats.converged || proc_stats.erle_db < 6.0);
                     if let Some(v) = e.human_vad.get() {
-                        if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() {
+                        if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() && !low_erle_playback {
                             v.feed_multi(&clean, if playback_active { None } else { multi.as_deref() });
                         } else {
                             v.idle();
                         }
                     }
                     if let Some(v) = e.intonation.get() {
-                        if live.is_some() && !mic_muted && muted_input && barge_enabled && !closing {
+                        if live.is_some() && !mic_muted && muted_input && barge_enabled && !closing && !low_erle_playback {
                             v.feed_multi(&raw, multi.as_deref());
                         } else {
                             v.idle();
@@ -3272,7 +3283,7 @@ impl Engine {
     /// Открыть разговор с моделью с явным словом активации.
     fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
         if p.is_classic() {
-            return crate::classic_voice::Classic::open_with(
+            return crate::classic_voice::Classic::open_with_bio(
                 &self.rt,
                 self.host.clone(),
                 self.tools.clone(),
@@ -3285,6 +3296,7 @@ impl Engine {
                 Some(self.proxy.clone()),
                 f32::from_bits(self.input_bg_bits.load(Ordering::Relaxed)),
                 speaker,
+                Some(self.bio.clone()),
             );
         }
         if ["", "live", "openai", "gemini", "grok", "eleven_realtime"].contains(&p.engine.as_str()) {
@@ -4047,6 +4059,28 @@ impl Engine {
             log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
             return None;
         }
+        if by_word
+            && s.bio_enabled
+            && s.bio_filter
+            && self.bio.available()
+            && self.bio.has_prints()
+            && clip.len() >= 8000
+        {
+            let trimmed = crate::bio::trim_for_bio(&clip);
+            let threshold = (crate::bio::profile_threshold(&s, &p.id) - 0.12).max(0.58);
+            if let Some(a) = self.bio.analyze(&trimmed)
+                && let Some((name, score)) = self.bio.best_similarity(&a.emb)
+            {
+                if score < threshold {
+                    log::info!(
+                        "биометрия: активация отклонена (лучшее сходство с «{name}» {:.1}% < {:.1}%)",
+                        score * 100.0,
+                        threshold * 100.0
+                    );
+                    return None;
+                }
+            }
+        }
         let mut speaker = None;
         let speaker_slot = if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
@@ -4358,7 +4392,13 @@ impl Engine {
         let mut tick = Instant::now();
         let mut output_error = false;
         loop {
-            let received = out.recv_timeout(Duration::from_millis(20));
+            /* Подаём звук в плеер небольшим окном упреждения (~2.5 с), чтобы ответы любой длины не переполняли буфер */
+            let received = if self.player.lag() >= Duration::from_millis(2500) {
+                std::thread::sleep(Duration::from_millis(20));
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                out.recv_timeout(Duration::from_millis(20))
+            };
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
             if x.dialog().take_stop_all() {
                 self.stop_voice("голосовая команда «стоп»");
@@ -4477,6 +4517,7 @@ impl Engine {
                                     st.playback_ends_at = None;
                                 }
                                 speaking = false;
+                                last_voice = Some(Instant::now());
                                 x.dialog().touch();
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
@@ -4553,6 +4594,9 @@ impl Engine {
                 continue;
             }
             tick = Instant::now();
+            if speaking {
+                last_voice = Some(Instant::now());
+            }
             if speaking
                 && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| Instant::now() >= end + PLAYBACK_TAIL_GRACE)
             {
@@ -4561,6 +4605,7 @@ impl Engine {
                 st.playback_ends_at = None;
                 drop(st);
                 speaking = false;
+                last_voice = Some(Instant::now());
                 x.dialog().touch();
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
@@ -7220,7 +7265,7 @@ mod tests {
         // (отклик, человек заговорил, сколько отсчётов не считать фразой)
         for (hold_echo, heard, expected) in [
             (0, false, super::RATE / 4),
-            (0, true, 0),
+            (0, true, super::RATE / 4),
             (8000, false, 8000),
             (8000, true, super::RATE / 4 + 8000),
         ] {

@@ -409,7 +409,7 @@ struct Playing {
 /// Синтез может отдать всю фразу сразу. Очередь ограничена и по числу кусков, и по длительности:
 /// если динамик завис, память не растёт без предела.
 const PLAY_QUEUE_CHUNKS: usize = 4096;
-const PLAY_QUEUE_SECS: usize = 60;
+const PLAY_QUEUE_SECS: usize = 300;
 
 impl Drop for Playing {
     fn drop(&mut self) {

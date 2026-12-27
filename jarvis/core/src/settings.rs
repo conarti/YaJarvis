@@ -998,6 +998,8 @@ pub struct Settings {
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
     pub bio_enabled: bool,
+    #[serde(default)]
+    pub bio_filter: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
     pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
@@ -1148,6 +1150,7 @@ impl Default for Settings {
             alarm_stream_url: String::new(),
             offline_home_commands: false,
             bio_enabled: false,
+            bio_filter: false,
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),

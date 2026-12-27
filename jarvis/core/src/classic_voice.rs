@@ -16,6 +16,7 @@ pub struct Classic {
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     speaker:Option<crate::bio::Speaker>,
+    bio:Option<Arc<crate::bio::BioStore>>,
     history:Mutex<Vec<crate::llm::Turn>>,
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
     proxy:Option<Arc<crate::vpn::Proxy>>,
@@ -108,12 +109,17 @@ impl Classic {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
+        Self::open_with_bio(rt,host,tools,journal,settings,profile,instructions,phrase,gemini_pool,proxy,initial_background,speaker,None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_bio(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>,bio:Option<Arc<crate::bio::BioStore>>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
         let min_vf = settings.limits.clamped().effective_min_voiced_frames();
-        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
+        let verify_bio_before_barge = settings.bio_enabled && settings.bio_filter && bio.as_ref().is_some_and(|b| b.available() && b.has_prints());
+        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,bio,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
             let mut vad=Capture::boosted_with_frames(silence_s,initial_background,boost_db,min_vf);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
@@ -123,12 +129,8 @@ impl Classic {
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
-                _=actor.onset.notified(),if barge=>{
-                    if !tasks.is_empty() {
-                        tasks.abort_all();
-                    }
-                    actor.generation.fetch_add(1,Ordering::SeqCst);
-                    actor.interrupted.store(true,Ordering::SeqCst);
+                _=actor.onset.notified()=>{
+                    /* Сигнал double-talk только открывает подачу очищенного звука в VAD; сам ответ не рубим до подтверждения речи */
                 },
                 Some(text)=messages.recv()=>{
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
@@ -180,7 +182,7 @@ impl Classic {
                     if vad.speaking {
                         actor.dialog.confirmed_speech(std::time::Instant::now());
                     }
-                    if started && barge && actor.sounding.load(Ordering::SeqCst) {
+                    if started && barge && !verify_bio_before_barge && actor.sounding.load(Ordering::SeqCst) {
                         tasks.abort_all();
                         actor.generation.fetch_add(1,Ordering::SeqCst);
                         actor.interrupted.store(true,Ordering::SeqCst);
@@ -214,6 +216,48 @@ impl Classic {
     }
     /// Фраза в текст. Пустая строка: в записи не было речи.
     async fn recognize(&self,context:&Context,pcm:Vec<i16>)->Result<String,String>{
+        if context.settings.bio_enabled
+            && context.settings.bio_filter
+            && let Some(bio) = context.bio.as_ref().filter(|b| b.available() && b.has_prints())
+        {
+            let trimmed = crate::bio::trim_for_bio(&pcm);
+            if trimmed.len() >= 8000 {
+                let bio = bio.clone();
+                let base_thr = crate::bio::profile_threshold(&context.settings, &context.profile.id);
+                let eff_thr = if trimmed.len() < 19_200 {
+                    (base_thr - 0.06).max(0.62)
+                } else {
+                    (base_thr - 0.02).max(0.65)
+                };
+                let check = tokio::task::spawn_blocking(move || {
+                    bio.analyze(&trimmed).and_then(|a| bio.best_similarity(&a.emb))
+                })
+                .await
+                .ok()
+                .flatten();
+                match check {
+                    Some((name, score)) if score >= eff_thr => {
+                        log::info!(
+                            "биометрия: фраза подтверждена («{name}», сходство {:.1}% >= {:.1}%)",
+                            score * 100.0,
+                            eff_thr * 100.0
+                        );
+                    }
+                    Some((name, score)) => {
+                        log::info!(
+                            "биометрия: фраза отклонена (лучшее сходство с «{name}» {:.1}% < {:.1}%)",
+                            score * 100.0,
+                            eff_thr * 100.0
+                        );
+                        return Ok(String::new());
+                    }
+                    None => {
+                        log::info!("биометрия: фраза отклонена (голос не выделен из шума)");
+                        return Ok(String::new());
+                    }
+                }
+            }
+        }
         let stt=context.profile.effective_stt_engine();
         let wav_b64=B64.encode(wav(&pcm));
         let response=match stt {
@@ -239,9 +283,10 @@ impl Classic {
             },
         };
         crate::lat::mark("STT готов");
-        let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();
+        let raw_text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();
+        let text=strip_stt_noise_tags(raw_text);
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
-        Ok(text.to_owned())
+        Ok(text)
     }
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.dialog.on_user_final(text);
@@ -630,6 +675,7 @@ pub(crate) struct Capture {
     speech: Vec<i16>,
     silence: usize,
     speaking: bool,
+    emitted_start: bool,
     voiced_frames: usize,
     min_voiced_frames: usize,
     silence_limit: usize,
@@ -665,6 +711,7 @@ impl Capture {
             speech: Vec::new(),
             silence: 0,
             speaking: false,
+            emitted_start: false,
             voiced_frames: 0,
             min_voiced_frames: 5,
             silence_limit,
@@ -718,9 +765,10 @@ impl Capture {
     pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
         let mut started = false;
         let mut finished = Vec::new();
+        let min_vf = if self.use_peak { self.min_voiced_frames } else { 2 };
         for chunk in pcm.chunks(320) {
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
-                || (self.use_peak && crate::engine::loud(chunk));
+                || (self.use_peak && sustained_loud_chunk(chunk));
             let steady = self.steady_noise(chunk);
             let voiced = voiced && !steady;
             let echo = self.echo > 0;
@@ -737,8 +785,11 @@ impl Capture {
             }
             if !self.speaking {
                 self.speaking = true;
-                started = true;
                 self.voiced_frames = 1;
+                self.emitted_start = min_vf <= 1;
+                if self.emitted_start {
+                    started = true;
+                }
                 self.silence = 0;
                 self.speech = std::mem::take(&mut self.preroll);
                 self.speech.extend_from_slice(chunk);
@@ -748,16 +799,20 @@ impl Capture {
             if voiced {
                 self.silence = 0;
                 self.voiced_frames += 1;
+                if !self.emitted_start && self.voiced_frames >= min_vf {
+                    self.emitted_start = true;
+                    started = true;
+                }
             } else {
                 self.silence += chunk.len();
                 if steady { self.silence = self.silence.max(STEADY_CHUNKS * 320); }
             }
             if self.silence >= self.silence_limit || self.speech.len() >= 16000 * 45 {
                 self.speaking = false;
+                self.emitted_start = false;
                 self.silence = 0;
                 let vf = std::mem::take(&mut self.voiced_frames);
                 let result = std::mem::take(&mut self.speech);
-                let min_vf = if self.use_peak { self.min_voiced_frames } else { 2 };
                 if result.len() >= 3200 && vf >= min_vf {
                     finished.push(result);
                 }
@@ -771,6 +826,43 @@ impl Capture {
         self.feed_chunks(pcm).1.into_iter().next()
     }
 }
+/** Отличает устойчивую голосовую энергию от одиночных импульсов (кликов мыши, клавиш и шорохов). */
+fn sustained_loud_chunk(chunk: &[i16]) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    let strong = chunk.iter().filter(|v| v.unsigned_abs() > 600).count();
+    if strong < (chunk.len() / 12).max(1) {
+        return false;
+    }
+    let rms = (chunk.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / chunk.len() as f64).sqrt();
+    let peak = crate::engine::peak(chunk);
+    rms >= 180.0 && peak <= 6.8 * rms
+}
+
+/** Убирает служебные пометки фоновых звуков типа (шум), [музыка] и одиночные знаки пунктуации из ответа STT. */
+fn strip_stt_noise_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' if depth_paren > 0 => depth_paren -= 1,
+            '[' => depth_brack += 1,
+            ']' if depth_brack > 0 => depth_brack -= 1,
+            _ if depth_paren == 0 && depth_brack == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().any(char::is_alphanumeric) {
+        cleaned
+    } else {
+        String::new()
+    }
+}
+
 fn resample_pcm(samples:&[i16],from_rate:usize,to_rate:usize)->Vec<i16>{
     if from_rate==to_rate || samples.is_empty(){return samples.to_vec();}
     let out_len=(samples.len() as u64 * to_rate as u64 / from_rate as u64) as usize;
@@ -814,7 +906,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),stt_model:"whisper-x".into(),llm_engine:"my-llm".into(),llm_model:"custom-m".into(),tts_engine:"my-tts".into(),tts_voice:"v1".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,bio:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
         let pcm1=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm1.len(),3);
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
@@ -1011,7 +1103,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             "Джарвис".into(),
         );
         let rx = sess.take_audio().unwrap();
-        let ctx = Context { speaker: None,
+        let ctx = Context { speaker: None, bio: None,
             host: host.clone(),
             tools,
             settings: Settings::default(),
@@ -1132,5 +1224,26 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         capture.feed_chunks(&vec![0; 48000]);
         assert!(!capture.feed_chunks(&sine_wave(16000, 28)).0);
         assert!(capture.feed_chunks(&sine_wave(8000, 400)).0);
+    }
+
+    #[test]
+    fn strip_stt_noise_tags_removes_audio_events_and_keeps_speech() {
+        assert_eq!(strip_stt_noise_tags("(шум)"), "");
+        assert_eq!(strip_stt_noise_tags("[музыка] ..."), "");
+        assert_eq!(strip_stt_noise_tags("(вздох) включи свет (щелчок)"), "включи свет");
+        assert_eq!(strip_stt_noise_tags("— ... ?"), "");
+    }
+
+    #[test]
+    fn classic_capture_ignores_clicks_and_synthetic_zero_frames() {
+        let mut capture = Capture::new(0.7, 30.0, 0);
+        capture.feed_chunks(&vec![0; 32000]);
+        let mut click = [18i16; 320];
+        click[10] = 2400;
+        click[11] = -1900;
+        for _ in 0..40 {
+            let (started, finished) = capture.feed_chunks(&click);
+            assert!(!started && finished.is_empty());
+        }
     }
 }

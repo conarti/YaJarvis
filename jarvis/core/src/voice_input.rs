@@ -58,6 +58,7 @@ pub(super) struct DoubleTalkDetector {
     samples: usize,
     floor: f64,
     triggered: bool,
+    quiet_samples: usize,
     frames_seen: u32,
     triggers: u32,
     in_rms_sum: f64,
@@ -74,6 +75,7 @@ impl Default for DoubleTalkDetector {
             samples: 0,
             floor: 35.0,
             triggered: false,
+            quiet_samples: 0,
             frames_seen: 0,
             triggers: 0,
             in_rms_sum: 0.0,
@@ -108,6 +110,24 @@ impl DoubleTalkDetector {
         self.last_delay_ms = stats.delay_ms;
 
         if self.triggered {
+            let low_erle = stats.echo_active && (!stats.converged || stats.erle_db < 6.0);
+            let hold_thr = if low_erle {
+                (self.floor * 3.0).max(210.0)
+            } else {
+                (self.floor * 2.4).max(85.0)
+            };
+            if rms(clean) > hold_thr {
+                self.quiet_samples = 0;
+            } else {
+                self.quiet_samples += clean.len();
+                /* Закрываем шлюз обратно после окончания реплики поверх ответа, чтобы остаток эха не мешал VAD завершить фразу */
+                if self.quiet_samples >= RATE * 700 / 1000 {
+                    self.triggered = false;
+                    self.quiet_samples = 0;
+                    self.frames.clear();
+                    self.samples = 0;
+                }
+            }
             return false;
         }
 
@@ -159,8 +179,10 @@ impl DoubleTalkDetector {
             && sound >= 100 * ms
             && clean_rms >= (self.floor * 7.0).max(450.0);
         let confirmed = if low_erle {
-            (human && voice >= 50 * ms && sound >= 80 * ms && clean_rms >= (self.floor * 4.0).max(240.0))
-                || (voice >= 90 * ms && sound >= 120 * ms && clean_rms >= (self.floor * 6.5).max(460.0))
+            /* При слабом ERLE требуем реальный уровень сигнала на входе, чтобы остаток эха ~30..150 не открывал ввод */
+            stats.in_rms >= 260.0
+                && ((human && voice >= 80 * ms && sound >= 110 * ms && clean_rms >= (self.floor * 4.5).max(300.0))
+                    || (voice >= 110 * ms && sound >= 140 * ms && clean_rms >= (self.floor * 6.5).max(480.0)))
         } else if human {
             (voice >= 40 * ms && sound >= 60 * ms)
                 || (voice >= 30 * ms && sound >= 80 * ms)
@@ -171,6 +193,7 @@ impl DoubleTalkDetector {
         };
         if confirmed {
             self.triggered = true;
+            self.quiet_samples = 0;
             self.triggers += 1;
             return true;
         }
@@ -192,6 +215,7 @@ impl DoubleTalkDetector {
         self.recent.clear();
         self.samples = 0;
         self.triggered = false;
+        self.quiet_samples = 0;
         self.frames_seen = 0;
         self.triggers = 0;
         self.in_rms_sum = 0.0;

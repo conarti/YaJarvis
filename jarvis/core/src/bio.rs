@@ -372,6 +372,15 @@ impl BioStore {
         match_embedding(&prints, emb, threshold)
     }
 
+    pub fn best_similarity(&self, emb: &[f32]) -> Option<(String, f32)> {
+        let prints = self.prints.lock().unwrap();
+        prints
+            .iter()
+            .filter(|p| !p.embeddings.is_empty())
+            .map(|p| (p.name.clone(), best_score(p, emb)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     /// Ручная проверка из панели: сходство с каждым и почему узнан или нет.
     pub fn check(&self, emb: &[f32], threshold: f32) -> Result<Value, String> {
         let prints = self.prints.lock().unwrap();
@@ -446,6 +455,39 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
 
 pub fn is_child(age_prob: f32) -> bool {
     age_prob >= 0.60
+}
+
+/** Вырезает активный голосовой участок без длинных хвостов тишины по краям для более точного эмбеддинга ECAPA-TDNN. */
+pub fn trim_for_bio(pcm: &[i16]) -> Vec<i16> {
+    const FRAME: usize = 320;
+    const MIN_LEN: usize = 8_000;
+    const MAX_LEN: usize = 48_000;
+    if pcm.len() <= MIN_LEN {
+        return pcm.to_vec();
+    }
+    let energies: Vec<f32> = pcm
+        .chunks(FRAME)
+        .map(|c| c.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / c.len().max(1) as f32)
+        .collect();
+    let peak_e = energies.iter().copied().fold(0.0f32, f32::max);
+    if peak_e < 20.0 {
+        return pcm[pcm.len().saturating_sub(MIN_LEN)..].to_vec();
+    }
+    let gate = (peak_e * 0.18).max(25.0);
+    let first = energies.iter().position(|&e| e >= gate).unwrap_or(0);
+    let last = energies.iter().rposition(|&e| e >= gate).unwrap_or(energies.len() - 1);
+    let mut start = first.saturating_sub(2) * FRAME;
+    let mut end = ((last + 3) * FRAME).min(pcm.len());
+    if end.saturating_sub(start) < MIN_LEN {
+        let need = MIN_LEN - end.saturating_sub(start);
+        start = start.saturating_sub(need / 2);
+        end = (start + MIN_LEN).min(pcm.len());
+        start = end.saturating_sub(MIN_LEN);
+    }
+    if end.saturating_sub(start) > MAX_LEN {
+        start = end - MAX_LEN;
+    }
+    pcm[start..end].to_vec()
 }
 
 #[cfg(test)]

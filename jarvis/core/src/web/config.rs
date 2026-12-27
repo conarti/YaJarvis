@@ -92,6 +92,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "music_source",
         "offline_home_commands",
         "bio_enabled",
+        "bio_filter",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
