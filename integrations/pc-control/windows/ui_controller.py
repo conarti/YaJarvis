@@ -46,6 +46,17 @@ KEY_MAP = {
     "pagedown": "{PgDn}",
     "pgup": "{PgUp}",
     "pgdn": "{PgDn}",
+    "insert": "{Ins}",
+    "ins": "{Ins}",
+    "printscreen": "{PrtSc}",
+    "prtsc": "{PrtSc}",
+    "win": "{Win}",
+    "windows": "{Win}",
+    "super": "{Win}",
+    "apps": "{Apps}",
+    "menu": "{Apps}",
+    "capslock": "{CapsLock}",
+    "F1": "{F1}",
     "f1": "{F1}",
     "f2": "{F2}",
     "f3": "{F3}",
@@ -76,25 +87,54 @@ def _check_failsafe() -> None:
         raise RuntimeError("Аварийная остановка: курсор мыши находится в верхнем левом углу экрана (0, 0).")
 
 
+def _escape_sendkeys_text(text: str) -> str:
+    """Экранирует спецсимволы синтаксиса uiautomation.SendKeys за один проход без двойной замены скобок."""
+    out: list[str] = []
+    for ch in text:
+        if ch == "{":
+            out.append("{{}")
+        elif ch == "}":
+            out.append("{}}")
+        elif ch == "(":
+            out.append("{(}")
+        elif ch == ")":
+            out.append("{)}")
+        elif ch == "\r":
+            continue
+        elif ch == "\n":
+            out.append("{Enter}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _format_chord(chord: str) -> str:
-    parts = [p.strip().lower() for p in chord.replace("-", "+").split("+") if p.strip()]
+    raw = chord.strip()
+    if not raw:
+        raise ValueError("Пустое сочетание клавиш.")
+    if raw in ("+", "-"):
+        return raw
+    parts = [p.strip().lower() for p in raw.replace("-", "+").split("+") if p.strip()]
     if not parts:
         raise ValueError("Пустое сочетание клавиш.")
     mods = ""
     main = parts[-1]
     for m in parts[:-1]:
-        if m in ("ctrl", "control"):
+        if m in ("ctrl", "control", "lctrl", "rctrl"):
             mods += "{Ctrl}"
-        elif m == "alt":
+        elif m in ("alt", "lalt", "ralt", "option"):
             mods += "{Alt}"
-        elif m == "shift":
+        elif m in ("shift", "lshift", "rshift"):
             mods += "{Shift}"
-        elif m in ("win", "windows", "super"):
+        elif m in ("win", "windows", "super", "meta"):
             mods += "{Win}"
-    key_token = KEY_MAP.get(main, main)
-    if len(key_token) == 1:
-        return f"{mods}{key_token}"
-    return f"{mods}{key_token}"
+    if main in KEY_MAP:
+        return f"{mods}{KEY_MAP[main]}"
+    if len(main) == 1:
+        return f"{mods}{_escape_sendkeys_text(main)}"
+    if main.upper() in auto.SpecialKeyNames:
+        return f"{mods}{{{main}}}"
+    raise ValueError(f"Неизвестная клавиша «{main}» в сочетании «{chord}».")
 
 
 def _window_pattern(ctrl: auto.Control) -> Any:
@@ -379,11 +419,8 @@ def run_ui_action(payload: dict[str, Any]) -> dict[str, Any]:
             if elem_id is not None or (nx is not None and ny is not None):
                 px, py, _ = STATE.resolve_point(elem_id, nx, ny)
                 auto.Click(px, py, waitTime=0.1)
-            escaped = (
-                text.replace("{", "{{}")
-                .replace("}", "{}}")
-            )
-            auto.SendKeys(escaped, interval=0.01, waitTime=0.05)
+            escaped = _escape_sendkeys_text(text)
+            auto.SendKeys(escaped, interval=0.008, waitTime=0.05)
             if payload.get("press_enter"):
                 auto.SendKeys("{Enter}", waitTime=0.05)
             note = f"Ввёл текст ({len(text)} симв.)."

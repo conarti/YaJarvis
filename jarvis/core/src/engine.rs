@@ -419,7 +419,8 @@ fn handoff_initial_audio(
         &[]
     } else {
         let before = match engine {
-            "chatgpt" | "classic" => preroll.len().saturating_sub(RATE / 4),
+            "chatgpt" => preroll.len().saturating_sub(RATE / 4),
+            "classic" => preroll.len(),
             "gemini" => preroll.len().saturating_sub(wake_word_tail(preroll)),
             _ => 0,
         };
@@ -7204,6 +7205,7 @@ mod tests {
         let hold: Vec<i16> = (0..960).map(|i| 5000 + (i as i16)).collect();
 
         for (engine, expected_preroll) in [
+            ("classic", 0),
             ("chatgpt", super::RATE / 4),
             ("gemini", super::RATE * 3 / 2),
             ("openai", preroll.len()),
@@ -7324,10 +7326,10 @@ mod tests {
         let preroll = vec![77i16; super::RATE];
         // (отклик, человек заговорил, сколько отсчётов не считать фразой)
         for (hold_echo, heard, expected) in [
-            (0, false, super::RATE / 4),
-            (0, true, super::RATE / 4),
+            (0, false, 0),
+            (0, true, 0),
             (8000, false, 8000),
-            (8000, true, super::RATE / 4 + 8000),
+            (8000, true, 8000),
         ] {
             let mut st = super::St {
                 holding: true,
