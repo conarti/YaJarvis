@@ -37,3 +37,8 @@ testdata/private/
 
 # Rust
 jarvis/target/
+
+# Local cross-build toolkit and build outputs
+/.buildkit/
+/dist/
+/integrations/pc-control/windows/config.json
