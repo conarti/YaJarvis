@@ -168,6 +168,12 @@ pub struct LedSettings {
     /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
     #[serde(default = "default_true")]
     pub alice_animations: bool,
+    /// Подсветка кольца в такт музыке при входящем воспроизведении по Bluetooth (режим Bluetooth-колонки).
+    #[serde(default = "default_true")]
+    pub bt_music: bool,
+    /// Анимация на экране (глазки / столбики / прогресс) при входящем воспроизведении по Bluetooth; false - обычные часы.
+    #[serde(default = "default_true")]
+    pub bt_display: bool,
 }
 
 impl LedSettings {
@@ -200,6 +206,8 @@ pub fn default_led() -> LedSettings {
         moods: true,
         auto_brightness: true,
         alice_animations: true,
+        bt_music: true,
+        bt_display: true,
     }
 }
 

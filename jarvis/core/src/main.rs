@@ -391,7 +391,7 @@ async fn run(f: Flags, store: settings::Store) {
         let (music, st) = (music.clone(), store.clone());
         speakervol::set_duck_wanted(move || {
             st.with(|s| s.alice_duck)
-                && (music.alice.lock().unwrap().playing() || music.phone.playing())
+                && (music.alice.lock().unwrap().playing() || music.phone.audio_streaming())
                 && !music.state().playing
         });
         let st = store.clone();

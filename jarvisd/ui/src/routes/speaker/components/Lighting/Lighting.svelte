@@ -66,6 +66,8 @@
   let enabled = $state(!!led.enabled);
   let style = $state(led.style === "native" ? "native" : "builtin");
   let musicLighting = $state(led.music !== false);
+  let btMusicLighting = $state(led.bt_music !== false);
+  let btDisplay = $state(led.bt_display !== false);
   let musicMode = $state(led.music_mode || "cover_two");
   let usesCover = $derived(["cover_one", "cover_two", "cover_three", "gradient"].includes(musicMode));
   let musicColor = $state(led.music_color || "#8d5cff");
@@ -316,6 +318,12 @@
               <SettingRange id="led-music-brightness" label="Яркость капель" min={5} max={100} step={5} value={musicBrightness} format={percent}
                 onchange={(value) => change("music_brightness", { music_brightness: value }, () => musicBrightness = value)} />
             </div>
+            <div class="f">
+              <label for="led-bt-music">Кольцо при воспроизведении по Bluetooth</label>
+              <SettingSelect id="led-bt-music" label="Кольцо при воспроизведении по Bluetooth" value={btMusicLighting} disabled={!!saving}
+                onchange={(next) => toggle(next, "bt_music", (v) => btMusicLighting = v, "Подсветка Bluetooth включена", "Подсветка Bluetooth выключена")} />
+              <small>Если выключить, в режиме Bluetooth-колонки кольцо не будет мигать под звук с телефона или ПК (для обычной музыки подсветка останется).</small>
+            </div>
           {/if}
           {#if supportsDisplay}
             <div class="f">
@@ -326,6 +334,14 @@
                 <small>Для обычной музыки режимы «вся книга» автоматически показывают время текущего трека.</small>
               {/if}
             </div>
+            {#if musicDisplay !== "off"}
+              <div class="f">
+                <label for="led-bt-display">Анимация дисплея (глазки / столбики) по Bluetooth</label>
+                <SettingSelect id="led-bt-display" label="Анимация дисплея по Bluetooth" value={btDisplay} disabled={!!saving}
+                  onchange={(next) => toggle(next, "bt_display", (v) => btDisplay = v, "Анимация экрана по Bluetooth включена", "По Bluetooth на экране будут часы")} />
+                <small>Если выключить, при игре звука по Bluetooth вместо мордашки или эквалайзера на экране спокойно остаются часы.</small>
+              </div>
+            {/if}
             {#if progressStyles.has(musicDisplay)}
               <div class="f">
                 <label for="led-music-display-chapter">Показывать номер главы</label>

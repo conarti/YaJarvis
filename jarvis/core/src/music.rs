@@ -3082,7 +3082,7 @@ pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 's
         let mut hold = AliceDuck::default();
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let ext_playing = music.alice.lock().unwrap().playing() || music.phone.playing();
+            let ext_playing = music.alice.lock().unwrap().playing() || music.phone.audio_streaming();
             let own_music = music.state().playing;
             let ducked = crate::speakervol::is_ducked();
             match hold.step(enabled(), talking(), ext_playing, own_music, ducked, Instant::now()) {

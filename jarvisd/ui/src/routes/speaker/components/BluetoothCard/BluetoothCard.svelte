@@ -1,8 +1,28 @@
 <script>
   import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
+  import { S, reload } from "#state/panelState.js";
 
   let bt = $state.raw(null);
+  let ledBusy = $state(false);
+  let btRingOn = $derived(S.settings?.led?.bt_music !== false);
+  let btFaceOn = $derived(S.settings?.led?.bt_display !== false);
+  let hasMusicLed = $derived(!!S.speaker?.music_lighting);
+  let hasDisplayLed = $derived(!!S.speaker?.display_animation);
+
+  async function patchBtLed(key, value, msg) {
+    if (ledBusy) return;
+    ledBusy = true;
+    try {
+      await api("PUT", "/api/settings", { led: { [key]: value } });
+      await reload();
+      toast(msg);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      ledBusy = false;
+    }
+  }
   let busy = $state(false);
   let scanning = $state(false);
   let scanHint = $state("");
@@ -192,6 +212,28 @@
             oninput={() => { nameTouched = true; }} onchange={rename} onkeydown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}>
           <small>Так колонку увидит телефон.</small>
         </div>
+        {#if hasMusicLed}
+          <div class="f">
+            <label for="bt-led-ring">Подсветка кольца под звук Bluetooth</label>
+            <label class="sw">
+              <input id="bt-led-ring" type="checkbox" role="switch" disabled={ledBusy} checked={btRingOn}
+                onchange={(e) => { const next = e.currentTarget.checked; e.currentTarget.checked = btRingOn; void patchBtLed("bt_music", next, next ? "Подсветка Bluetooth включена" : "Подсветка Bluetooth выключена"); }}>
+              <span class="tr"></span>
+            </label>
+            <small>Светить кольцом в такт звуку с телефона или ПК. На обычную музыку колонки не влияет.</small>
+          </div>
+        {/if}
+        {#if hasDisplayLed}
+          <div class="f">
+            <label for="bt-led-face">Мордашка / эквалайзер на экране при Bluetooth</label>
+            <label class="sw">
+              <input id="bt-led-face" type="checkbox" role="switch" disabled={ledBusy} checked={btFaceOn}
+                onchange={(e) => { const next = e.currentTarget.checked; e.currentTarget.checked = btFaceOn; void patchBtLed("bt_display", next, next ? "Анимация экрана при Bluetooth включена" : "При Bluetooth на экране будут часы"); }}>
+              <span class="tr"></span>
+            </label>
+            <small>Когда выключено, в режиме Bluetooth-колонки на дисплее спокойно показываются часы.</small>
+          </div>
+        {/if}
       {/if}
     {:else if bt?.supported}
       <div class="f">

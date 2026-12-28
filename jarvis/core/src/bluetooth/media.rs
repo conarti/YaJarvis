@@ -98,13 +98,18 @@ pub(super) struct Remote {
     control: bool,
     playing: bool,
     paused: bool,
+    stopped: bool,
     stream: bool,
     transport_volume: Option<(String, u8)>,
 }
 
 impl Remote {
     fn active(&self) -> bool {
-        // Некоторые телефоны оставляют транспорт открытым после Pause.
+        /* Windows держит A2DP-транспорт открытым (stream=true) даже при Status=stopped, когда медиа не играет */
+        self.playing || (self.stream && !self.paused && !self.stopped)
+    }
+
+    fn stream_open(&self) -> bool {
         self.playing || (self.stream && !self.paused)
     }
 }
@@ -197,6 +202,7 @@ pub(super) fn read_remote(raw: &str, preferred: Option<&str>) -> Option<Remote> 
                         r.player = Some(path.to_owned());
                         r.playing = playing;
                         r.paused = text == "paused";
+                        r.stopped = text == "stopped";
                     }
                 }
                 ("org.bluez.MediaTransport1", "UUID") => {
@@ -236,6 +242,8 @@ struct Focus {
     paused_at: Option<Instant>,
     // После выбора локальной музыки ждём, пока телефон подтвердит паузу.
     yielding: Option<Instant>,
+    /* Для устройств без активного AVRCP-плеера (например, ПК держит A2DP открытым): не прерываем музыку колонки до переоткрытия потока */
+    yielded_stream: bool,
 }
 
 #[derive(Default)]
@@ -284,6 +292,11 @@ impl Focus {
         if !same {
             self.paused_at = None;
             self.yielding = None;
+            self.yielded_stream = false;
+        }
+        if next.as_ref().is_some_and(|r| r.playing) {
+            /* Явный старт медиа-плеера на телефоне/ПК снимает уступку локальной музыке */
+            self.yielded_stream = false;
         }
         if next.as_ref().is_some_and(Remote::active) {
             self.paused_at = None;
@@ -292,6 +305,7 @@ impl Focus {
                 self.paused_at = Some(now);
             }
             self.yielding = None;
+            self.yielded_stream = false;
         }
         self.seen = Some(now);
         self.remote = next;
@@ -299,6 +313,15 @@ impl Focus {
 
     fn playing(&self, now: Instant) -> bool {
         self.current(now).is_some_and(Remote::active)
+            && !self.yielded_stream
+            && !self
+                .yielding
+                .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
+    }
+
+    fn stream_open(&self, now: Instant) -> bool {
+        self.current(now).is_some_and(Remote::stream_open)
+            && !self.yielded_stream
             && !self
                 .yielding
                 .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
@@ -334,6 +357,11 @@ impl Focus {
 impl Phone {
     pub(crate) fn playing(&self) -> bool {
         self.0.lock().unwrap().playing(Instant::now()) && !super::is_source_mode()
+    }
+
+    /// Открыт входящий Bluetooth A2DP-поток (даже если ОС вроде Windows показывает Status=stopped для игры или системных звуков).
+    pub(crate) fn audio_streaming(&self) -> bool {
+        self.0.lock().unwrap().stream_open(Instant::now()) && !super::is_source_mode()
     }
 
     pub(crate) fn paused_recently(&self) -> bool {
@@ -422,17 +450,31 @@ impl Phone {
     // Пользователь явно начал воспроизведение на колонке. Проигрыватель
     // телефона теперь не должен перехватывать последующее «продолжи».
     pub(crate) async fn yield_to_local(&self) -> Result<(), String> {
-        let remote = {
+        let (remote, was_mpris_playing) = {
             let mut f = self.0.lock().unwrap();
             f.paused_at = None;
-            if !f.playing(Instant::now()) || super::is_source_mode() {
+            if super::is_source_mode() {
                 return Ok(());
             }
+            let Some(cur) = f.current(Instant::now()).cloned() else {
+                return Ok(());
+            };
+            if !cur.stream_open() {
+                return Ok(());
+            }
+            let mpris_playing = cur.playing;
             f.yielding = Some(Instant::now());
-            f.remote.clone().unwrap()
+            if !mpris_playing {
+                f.yielded_stream = true;
+            }
+            (cur, mpris_playing)
         };
         let result = send(&remote, "Pause").await;
         if result.is_err() {
+            if !was_mpris_playing {
+                /* На ПК открыт фоновый A2DP-поток без активного медиа-плеера: не мешаем колонке включить свою музыку */
+                return Ok(());
+            }
             self.0.lock().unwrap().yielding = None;
         }
         result
@@ -682,7 +724,7 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                             crate::sounds::Sound::BtOff
                         });
                     }
-                } else if playing && !was_playing {
+                } else if playing && !was_playing && e.store.led_for().bt_music {
                     crate::led::station_event("bluetooth_playing");
                 }
             }

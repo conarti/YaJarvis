@@ -194,7 +194,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
+            for key in ["enabled", "music", "bt_music", "bt_display", "eyes", "moods", "auto_brightness", "alice_animations"] {
                 if let Some(value) = obj.get(key) {
                     let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
                     out[k][key] = enabled.into();

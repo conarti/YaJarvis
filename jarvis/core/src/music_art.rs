@@ -57,8 +57,18 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     let mut retry_at = Instant::now();
     loop {
         tick.tick().await;
-        let settings = store.led_for();
-        let playing_now = music.playing();
+        let mut settings = store.led_for();
+        let local_now = music.local_playing();
+        let bt_only = !local_now && (music.phone.playing() || music.phone.audio_streaming());
+        if bt_only {
+            if !settings.bt_music {
+                settings.music = false;
+            }
+            if !settings.bt_display {
+                settings.music_display = crate::settings::MusicDisplayStyle::Off;
+            }
+        }
+        let playing_now = local_now || (bt_only && (settings.music || settings.music_display != crate::settings::MusicDisplayStyle::Off));
         // С анимациями Алисы кольцо под её музыку и блютуз рисует прошивка, наше — только для плагинов.
         // Экран Миди прошивка под музыку не занимает (часы Алисы выключены), там эквалайзер всегда наш.
         let hers = crate::alice::draws_ring() && !music.plugin_playing();
