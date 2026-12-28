@@ -660,6 +660,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
 /// introduced while there is a connected peer, including mid-track joins.
 pub struct Lead {
     group: Arc<Group>,
+    buf: i64,
     next: i64,
     queue: std::collections::VecDeque<(i64, Vec<u8>, bool)>,
 }
@@ -728,18 +729,28 @@ fn frame_output(normal: Output) -> Output {
     CHANNEL_CHECK.try_with(|side| Output::Shared(*side)).unwrap_or(normal)
 }
 
+pub fn can_route_bt() -> bool {
+    current().is_some_and(|g| {
+        g.routes_music() && *g.output.lock().unwrap() != Output::Local
+    })
+}
+
 impl Lead {
     pub fn stale(&self) -> bool {
         !current().is_some_and(|g| Arc::ptr_eq(&g, &self.group) && g.routes_music())
     }
     pub fn connected() -> Option<Self> {
+        Self::connected_with_buffer(BUFFER)
+    }
+    pub fn connected_with_buffer(buf_us: i64) -> Option<Self> {
         let group = current()?;
         if !group.routes_music() {
             return None;
         }
-        let buf = BUFFER;
+        let buf = buf_us.clamp(60_000, 500_000);
         Some(Self {
             group,
+            buf,
             next: us() + buf,
             queue: Default::default(),
         })
@@ -752,8 +763,9 @@ impl Lead {
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> io::Result<()> {
         let g = &self.group;
-        let buf = BUFFER;
-        let at = self.next.max(us() + buf - 60_000);
+        let buf = self.buf;
+        let margin = (buf / 3).min(60_000);
+        let at = self.next.max(us() + buf - margin);
         self.next = at + (bytes.len() as i64 * 1_000_000) / 192000;
         wait_until(at - buf).await;
         let output = frame_output(*g.output.lock().unwrap());

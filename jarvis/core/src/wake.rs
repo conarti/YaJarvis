@@ -95,10 +95,8 @@ impl Detector {
 
         if let Some((oww, slots)) = &mut self.multi_oww {
             let default_slot = slots.iter().position(|slot| slot.is_default);
-            let hit = match default_slot.zip(tuning) {
-                Some(setting) => oww.feed_with_tuning(pcm, Some(setting)),
-                None => oww.feed(pcm),
-            };
+            /* Применяем подстройку чувствительности во время музыки и ответа ко всем загруженным OWW-головам, включая обученные слова профиля. */
+            let hit = oww.feed_all_with_tuning(pcm, tuning);
             if let Some((idx, prob)) = hit
                 && let Some(slot) = slots.get(idx)
             {
@@ -113,8 +111,8 @@ impl Detector {
             max_p = max_p.max(oww.last_prob());
             if let Some(idx) = default_slot {
                 default_p = oww.head_last_prob(idx);
-                self.near_wake = oww.head_near_wake(idx);
             }
+            self.near_wake = oww.best_near_wake();
         }
 
         let mut kws_hit: Option<(usize, WakeHit)> = None;

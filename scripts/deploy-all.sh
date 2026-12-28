@@ -60,6 +60,10 @@ deploy_one() {
         uploaded=1
         break
       fi
+      if printf '%s' "$res" | grep -q 'Остановите разговор и музыку'; then
+        echo "[$label] Играет музыка или активен Bluetooth, перехожу на атомарную выкатку по SSH..."
+        break
+      fi
       echo "[$label] Ответ загрузки ($base): $res" >&2
     else
       echo "[$label] Колонка в диалоге, жду 2 с..."
@@ -68,8 +72,9 @@ deploy_one() {
   done
 
   if [ "$uploaded" != "1" ]; then
-    echo "[$label] Не удалось загрузить обновление на $base" >&2
-    return 1
+    echo "[$label] Панель занята музыкой/Bluetooth, обновляю атомарно по SSH..."
+    cat "$BIN" | ssh -p 2222 -o ConnectTimeout=6 "root@$ip" 'cat > /data/opt/jarvisd/.jarvisd.deploy && chmod 755 /data/opt/jarvisd/.jarvisd.deploy && mv -f /data/opt/jarvisd/.jarvisd.deploy /data/opt/jarvisd/jarvisd && sync'
+    ssh -p 2222 -o ConnectTimeout=6 "root@$ip" 'nohup /data/opt/jarvisd/jarvisd.sh restart </dev/null >/dev/null 2>&1 &'
   fi
 
   sleep 5

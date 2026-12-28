@@ -391,7 +391,8 @@ async fn run(f: Flags, store: settings::Store) {
         let (music, st) = (music.clone(), store.clone());
         speakervol::set_duck_wanted(move || {
             st.with(|s| s.alice_duck)
-                && (music.alice.lock().unwrap().playing() || music.phone.audio_streaming())
+                && (music.alice.lock().unwrap().playing()
+                    || (music.phone.audio_streaming() && !bluetooth::stereo::is_relay_active()))
                 && !music.state().playing
         });
         let st = store.clone();
@@ -826,6 +827,7 @@ async fn run(f: Flags, store: settings::Store) {
     bluetooth::keep_name(store.clone());
     #[cfg(unix)]
     tokio::spawn(bluetooth::media::watch(Arc::downgrade(&engine)));
+    tokio::spawn(bluetooth::stereo::watch(Arc::downgrade(&engine), f.data.clone()));
     #[cfg(unix)]
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());

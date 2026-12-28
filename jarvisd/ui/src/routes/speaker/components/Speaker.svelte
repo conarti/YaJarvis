@@ -947,7 +947,7 @@
   {@render settingSection("Wi-Fi", "", wifiSetupFields)}
   <BluetoothCard />
 {:else if section==="house"}
-  <House />
+  <House {settings} {pending} {save} />
 {:else if section==="wake"}
 {@render settingSection("Активация", "Общие настройки для всех ассистентов", wakeFields)}
 {#if state.standalone?.bio_available}

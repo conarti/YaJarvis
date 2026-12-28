@@ -1,8 +1,8 @@
 {
   "id": "web-browser",
   "name": "Веб-браузер",
-  "version": "1.2.0",
-  "description": "Быстрый браузер на базе playwright-cli: фоновые вкладки домашнего Helium (пока ПК включён) + серверный Xvfb-браузер 24/7 (когда ПК выключен).",
+  "version": "2.0.0",
+  "description": "Быстрое управление фоновыми вкладками живого браузера Helium на домашнем ПК и прямое чтение веб-страниц с колонки.",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
@@ -11,33 +11,14 @@
   "min_core": "0.11.7",
   "provides": ["tools"],
   "permissions": ["tools", "network"],
-  "network_allow": ["46.36.223.184", "192.168.0.0/24", "r.jina.ai"],
+  "network_allow": ["192.168.0.0/24", "r.jina.ai"],
   "actions": [
-    {"id": "ping", "label": "Проверить серверный браузер"},
-    {"id": "sync-cookies", "label": "Загрузить куки в браузер"}
+    {"id": "ping", "label": "Проверить связь с браузером ПК"}
   ],
   "settings": [
     {
-      "key": "server_host",
-      "label": "Адрес сервера браузера",
-      "type": "text",
-      "default": "46.36.223.184"
-    },
-    {
-      "key": "server_port",
-      "label": "Порт сервера браузера",
-      "type": "number",
-      "default": 8790
-    },
-    {
-      "key": "server_token",
-      "label": "Токен сервера браузера",
-      "type": "password",
-      "required": true
-    },
-    {
       "key": "pc_host",
-      "label": "IP домашнего ПК (для показа ссылок и экспорта кук)",
+      "label": "IP домашнего ПК",
       "type": "text",
       "default": "192.168.0.56"
     },
@@ -50,14 +31,8 @@
     {
       "key": "pc_token",
       "label": "Токен сервиса ПК",
-      "type": "password"
-    },
-    {
-      "key": "cookies_json",
-      "label": "JSON кук (экспорт Cookie-Editor или storageState)",
-      "type": "text",
-      "default": "",
-      "hint": "Можно вставить JSON-массив кук сюда и нажать «Загрузить куки в браузер», либо положить cookies.json в папку YaJarvis-PC на компьютере."
+      "type": "password",
+      "required": true
     }
   ]
 }

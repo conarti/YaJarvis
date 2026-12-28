@@ -1080,6 +1080,10 @@ pub struct Settings {
     pub bt_route_music: bool,
     #[serde(default = "default_true")]
     pub bt_route_sounds: bool,
+    #[serde(default = "default_true")]
+    pub bt_stereo_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bt_stereo_low_latency: bool,
     /// Локальный mDNS-домен `<имя>.local` (пусто — `yajarvis`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub local_domain: String,
@@ -1254,6 +1258,8 @@ impl Default for Settings {
             bt_route_voice: true,
             bt_route_music: true,
             bt_route_sounds: true,
+            bt_stereo_enabled: true,
+            bt_stereo_low_latency: true,
             local_domain: String::new(),
             native_timers: true,
             alarm_button_only: false,

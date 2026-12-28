@@ -652,6 +652,61 @@ impl MultiOww {
         self.feed_with_tuning(pcm, None)
     }
 
+    pub fn feed_all_with_tuning(
+        &mut self,
+        pcm: &[i16],
+        tuning: Option<crate::WakeTuning>,
+    ) -> Option<(usize, f32)> {
+        let mut best_hit: Option<(usize, f32)> = None;
+        let heads = &mut self.heads;
+        for head in heads.iter_mut() {
+            head.near_wake = None;
+        }
+        let sens_fn = &self.sensitivity;
+        let last_prob = &mut self.last_prob;
+        let last_wake_prob = &mut self.last_wake_prob;
+        self.features.stream(pcm, |feats, _| {
+            let sens = sens_fn();
+            let mut max_p = 0.0f32;
+            let mut step_best: Option<(usize, f32)> = None;
+            for (idx, head) in heads.iter_mut().enumerate() {
+                let hit = match tuning {
+                    Some(value) => {
+                        head.eval_with_minimum(&feats.ring, value.sensitivity, value.min_prob)
+                    }
+                    None => head.eval(&feats.ring, sens),
+                };
+                max_p = max_p.max(head.last_prob);
+                if hit {
+                    let wp = head.last_wake_prob;
+                    if step_best.is_none_or(|(_, prev)| wp > prev) {
+                        step_best = Some((idx, wp));
+                    }
+                }
+            }
+            *last_prob = max_p;
+            if let Some((win_idx, win_prob)) = step_best {
+                for (idx, head) in heads.iter_mut().enumerate() {
+                    if idx != win_idx {
+                        head.suppress(21);
+                    }
+                }
+                *last_wake_prob = win_prob;
+                if best_hit.is_none_or(|(_, prev)| win_prob > prev) {
+                    best_hit = Some((win_idx, win_prob));
+                }
+            }
+        });
+        best_hit
+    }
+
+    pub fn best_near_wake(&self) -> Option<crate::NearWake> {
+        self.heads
+            .iter()
+            .filter_map(|h| h.near_wake)
+            .max_by(|a, b| a.prob.total_cmp(&b.prob))
+    }
+
     /// Переопределяет чувствительность одной фразы поверх общих признаков.
     pub fn feed_with_tuning(
         &mut self,

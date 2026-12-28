@@ -26,6 +26,13 @@ fn bt_raw_to_pct(raw: u8) -> i64 {
     (i64::from(raw.min(127)) * 100 + 63) / 127
 }
 
+pub(crate) fn active_sink_mac() -> Option<String> {
+    let dev = TRANSPORT_SYNC.lock().unwrap().device.clone()?;
+    let (_, tail) = dev.split_once("/dev_")?;
+    let raw = tail.split('/').next()?;
+    (raw.len() == 17).then(|| raw.replace('_', ":"))
+}
+
 /// Синхронизирует локальное изменение громкости колонки (кнопки, панель, голос) обратно в ползунок
 /// подключённого Bluetooth-устройства (Absolute Volume), чтобы оба ползунка всегда совпадали.
 pub(crate) fn notify_local_speaker_volume_pct(pct: i64) {
@@ -304,8 +311,10 @@ impl Focus {
             if same && self.yielding.is_none() && self.remote.as_ref().is_some_and(Remote::active) {
                 self.paused_at = Some(now);
             }
-            self.yielding = None;
-            self.yielded_stream = false;
+            if !next.as_ref().is_some_and(Remote::stream_open) {
+                self.yielding = None;
+                self.yielded_stream = false;
+            }
         }
         self.seen = Some(now);
         self.remote = next;

@@ -17,6 +17,7 @@ use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub(crate) mod media;
+pub(crate) mod stereo;
 mod adapter;
 pub(crate) use adapter::{asks_status, status_reply};
 
@@ -1078,8 +1079,11 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
                 }
                 std::thread::sleep(Duration::from_millis(350));
             }
-            if !has_running_comm(&["bluealsa-aplay"]) && std::path::Path::new("/etc/init.d/S53bluealsa-aplay").exists() {
-                let _ = Command::new("sh").args(["/etc/init.d/S53bluealsa-aplay", "start"]).output();
+            /* Не вызываем S53bluealsa-aplay start: в прошивке станции он запускает бесконечный aplay /dev/zero и блокирует dmix. */
+            if !stereo::is_relay_active() && !has_running_comm(&["bluealsa-aplay"]) && std::path::Path::new("/usr/bin/bluealsa-aplay").exists() {
+                let _ = Command::new("start-stop-daemon")
+                    .args(["-S", "-b", "-x", "/usr/bin/bluealsa-aplay", "-n", "bluealsa-aplay", "--", "-D", "bluetooth", "-M", "disable", "-S"])
+                    .output();
                 let bt_vol = RUNTIME.read().map(|_| 100).unwrap_or(100);
                 crate::speakervol::apply_bluetooth_volume(bt_vol);
             }
@@ -1104,9 +1108,6 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
         }
 
         if aplay_running {
-            if std::path::Path::new("/etc/init.d/S53bluealsa-aplay").exists() {
-                let _ = Command::new("sh").args(["/etc/init.d/S53bluealsa-aplay", "stop"]).output();
-            }
             let _ = Command::new("killall").args(["-q", "bluealsa-aplay"]).output();
         }
 

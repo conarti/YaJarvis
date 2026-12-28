@@ -111,6 +111,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "bt_route_voice",
         "bt_route_music",
         "bt_route_sounds",
+        "bt_stereo_enabled",
+        "bt_stereo_low_latency",
     ];
     let mut out = serde_json::to_value(&*s)?;
     for (k, v) in input {

@@ -2,6 +2,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { api, toast } from "#helpers/core.js";
   import { household } from "#state/house.js";
+  let { settings = {}, pending = new Set(), save = null } = $props();
   let name=$state(null), password=$state(""), target=$state(""), busy=$state(""), text=$state(""), mode=$state("message"), minutes=$state(5);
   let speakers=$derived($household?.peers||[]);
   let peer=$derived(speakers.find(p=>p.id===target)||speakers[0]);
@@ -9,7 +10,7 @@
   let partner=$derived(share?.peer?(speakers.find(p=>p.id===share.peer.id)||share.peer):peer);
   let audio=$derived($household?.audio);
   let audioMode=$derived(!audio||audio.mode==="off"?"":$household.moved?"move":audio.side||"both");
-  let audioStatus=$derived(!audio||audio.mode==="off"?"":!audio.peers?"Ожидание связи":audio.local_only?"Играет только здесь. Выберите «Вместе» или канал стереопары, чтобы снова слушать на двух колонках.":audio.streaming?(audio.mode==="follow"?"Получаю звук.":"Передаю звук."):"Соединение установлено, жду музыку из плеера.");
+  let audioStatus=$derived(!audio||audio.mode==="off"?"":!audio.peers?"Ожидание связи":audio.local_only?"Играет только здесь. Выберите «Вместе» или канал стереопары, чтобы снова слушать на двух колонках.":audio.streaming?(audio.mode==="follow"?"Получаю звук.":"Передаю звук."):"Соединение установлено, жду звук из плеера или Bluetooth.");
   async function run(op,body="",recipient=peer){
     if(busy)return;
     busy=op;
@@ -171,8 +172,28 @@
               value={Boolean($household.sync_volume ?? audio?.sync_volume)}
               disabled={!!busy}
               onchange={on => run("sync_volume", on ? "on" : "off")} />
-            <small>Менять громкость сразу на всех колонках стереопары — с кнопок, голосом и из панели.</small>
+            <small>Менять громкость сразу на всех колонках стереопары - с кнопок, голосом и из панели.</small>
           </div>
+          {#if save && audio?.mode !== "follow"}
+            <div class="f">
+              <label for="house-bt-stereo">Звук Bluetooth на обе колонки</label>
+              <SettingSelect id="house-bt-stereo" label="Звук Bluetooth на обе колонки"
+                value={settings.bt_stereo_enabled !== false}
+                disabled={pending.has("bt_stereo_enabled")}
+                onchange={on => save("bt_stereo_enabled", () => ({ bt_stereo_enabled: on }), on ? "Bluetooth в стереопаре включён" : "Bluetooth играет только на этой колонке")} />
+              <small>Передаёт звук подключённого по Bluetooth компьютера или телефона на обе колонки стереопары.</small>
+            </div>
+            {#if settings.bt_stereo_enabled !== false}
+              <div class="f">
+                <label for="house-bt-latency">Низкая задержка Bluetooth</label>
+                <SettingSelect id="house-bt-latency" label="Низкая задержка Bluetooth"
+                  value={settings.bt_stereo_low_latency !== false}
+                  disabled={pending.has("bt_stereo_low_latency")}
+                  onchange={on => save("bt_stereo_low_latency", () => ({ bt_stereo_low_latency: on }), on ? "Включена низкая задержка Bluetooth (~90 мс)" : "Включён стандартный буфер (~260 мс)")} />
+                <small>Уменьшает сетевой буфер до ~90 мс для игр и видео. Если при слабом Wi-Fi звук прерывается, выключите для буфера 260 мс.</small>
+              </div>
+            {/if}
+          {/if}
         </div>
       </section>
     {/if}

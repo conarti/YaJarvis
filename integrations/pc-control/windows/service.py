@@ -8,8 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from cookie_exporter import export_browser_cookies
-from pc_browser import handle_pc_browser, handle_pc_import_cookies
+from pc_browser import handle_pc_browser
 from screen_state import (
     active_window_summary,
     capture_raw_bytes,
@@ -114,15 +113,8 @@ class Handler(BaseHTTPRequestHandler):
                 window_title = str(payload.get("window_title") or "")
                 self._reply(200, capture_state(scope=scope, window_title=window_title))
                 return
-            if self.path == "/cookies/export":
-                domain = str(payload.get("domain") or "")
-                self._reply(200, export_browser_cookies(domain_filter=domain))
-                return
             if self.path == "/browser":
                 self._reply(200, handle_pc_browser(payload))
-                return
-            if self.path == "/browser/cookies":
-                self._reply(200, handle_pc_import_cookies(payload))
                 return
             if self.path == "/quick":
                 self._reply(200, run_quick_action(payload))
@@ -162,13 +154,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/restart":
                 self._reply(200, {"ok": True})
                 srv = self.server
+
                 def _reexec() -> None:
                     import subprocess
                     time.sleep(0.2)
                     srv.shutdown()
                     srv.server_close()
-                    subprocess.Popen([sys.executable, str(Path(__file__).resolve())], cwd=str(BASE_DIR))
+                    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve())],
+                        cwd=str(BASE_DIR),
+                        close_fds=True,
+                        creationflags=flags,
+                    )
                     os._exit(0)
+
                 threading.Thread(target=_reexec, daemon=True).start()
                 return
             self._reply(404, {"error": "Маршрут не найден."})

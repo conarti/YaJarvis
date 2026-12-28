@@ -1925,7 +1925,7 @@ impl Engine {
                         .then(|| {
                             if e.player.playing() || e.saying.load(Ordering::Relaxed) {
                                 WakeCondition::Reply
-                            } else if e.music_playing() {
+                            } else if e.music_playing() || e.music.phone.audio_streaming() {
                                 WakeCondition::Music
                             } else {
                                 WakeCondition::Quiet
@@ -4112,7 +4112,12 @@ impl Engine {
             log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
             return None;
         }
+        /* Персональное короткое слово активации (~0.5 с) уже обучено на голос владельца и слишком коротко для устойчивого эмбеддинга на фоне музыки. */
+        let custom_wake_confident = crate::fastcmd::norm_text(&wake_phrase)
+            != crate::fastcmd::norm_text(crate::wake_profiles::DEFAULT_PHRASE)
+            && wake_prob >= 0.78;
         if by_word
+            && !custom_wake_confident
             && s.bio_enabled
             && s.bio_filter
             && self.bio.available()
@@ -6218,14 +6223,18 @@ impl Engine {
     /// сразу играет быстрый отклик и открывается разговор (раньше тишина стоила 3 с и глушила отклик).
     /// Тишина сразу после слова активации: хозяин не продолжил фразу и не отменил разговор.
     fn quiet_after_wake(&self, wake_at: Instant, gap: Duration) -> bool {
+        /* Пропускаем хвост допроизнесения самого слова активации (первые 180 мс после срабатывания детектора), чтобы он не отменял голосовой отклик. */
+        let tail_guard = Duration::from_millis(180);
+        let check_from = wake_at + tail_guard;
+        let check_until = check_from + gap;
         loop {
             {
                 let st = self.st.lock().unwrap();
-                if st.aborted || st.input_at.is_some_and(|at| at >= wake_at) {
+                if st.aborted || st.input_at.is_some_and(|at| at >= check_from) {
                     return false;
                 }
             }
-            if wake_at.elapsed() >= gap {
+            if Instant::now() >= check_until {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
