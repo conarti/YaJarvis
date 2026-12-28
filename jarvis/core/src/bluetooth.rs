@@ -385,10 +385,6 @@ pub fn bluealsa_args(kind: BlueAlsaKind, mode: &str, quality: &str, with_mic: bo
     let mut args = Vec::new();
     if mode != "source" {
         args.extend(["-p".into(), "a2dp-sink".into()]);
-        if kind == BlueAlsaKind::BlueAlsaLegacy {
-            // Retain existing Lite multi-profile sink default cleanly
-            args.extend(["-p".into(), "a2dp-source".into(), "-p".into(), "hfp-ag".into()]);
-        }
         args.push("--sbc-quality=high".into());
         if kind == BlueAlsaKind::BlueAlsaD {
             args.push("-S".into());
@@ -1013,6 +1009,28 @@ fn spawn_detached(bin: &str, args: &[String]) -> std::io::Result<std::process::C
 }
 
 #[cfg(unix)]
+pub(crate) fn disable_hci_sniff(mac: Option<&str>) {
+    /* На UART Bluetooth-чипе Amlogic (Станция Миди) переход в Sniff ~1 с от Windows вызывает обрыв связи по таймауту через 20 с */
+    let hciconfig = if std::path::Path::new("/usr/bin/hciconfig").exists() {
+        "/usr/bin/hciconfig"
+    } else {
+        "hciconfig"
+    };
+    let _ = Command::new(hciconfig).args(["hci0", "lp", "rswitch"]).output();
+    if let Some(mac) = mac.and_then(normalize_mac) {
+        let hcitool = if std::path::Path::new("/usr/bin/hcitool").exists() {
+            "/usr/bin/hcitool"
+        } else {
+            "hcitool"
+        };
+        let _ = Command::new(hcitool).args(["lp", &mac, "RSWITCH"]).output();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn disable_hci_sniff(_mac: Option<&str>) {}
+
+#[cfg(unix)]
 fn audio_pcms() -> Vec<AudioPcms> {
     // Both daemon versions provide ObjectManager. Lite does not ship bluealsactl.
     if let Ok(out) = Command::new("dbus-send").args([
@@ -1043,28 +1061,27 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
             return Err("BlueALSA не установлена на этой прошивке".into());
         }
         if mode != "source" {
+            disable_hci_sniff(None);
             let need_restart = match running_bluealsa_args() {
                 Some((_, args)) => {
                     let is_sink = args.windows(2).any(|w| w == ["-p", "a2dp-sink"]);
-                    let source_only = args.windows(2).any(|w| w == ["-p", "a2dp-source"]) && !is_sink;
-                    !is_sink || source_only
+                    let has_source = args.windows(2).any(|w| w == ["-p", "a2dp-source"]);
+                    !is_sink || has_source
                 }
                 None => true,
             };
             if need_restart {
                 stop_bluealsa_daemons();
-                if std::path::Path::new("/etc/init.d/S52bluealsa").exists() {
-                    let _ = Command::new("sh").args(["/etc/init.d/S52bluealsa", "start"]).output();
-                } else {
-                    let args = bluealsa_args(kind, "sink", "high", false);
-                    if let Ok(child) = spawn_detached(bin, &args) {
-                        reap_child(child);
-                    }
+                let args = bluealsa_args(kind, "sink", "high", false);
+                if let Ok(child) = spawn_detached(bin, &args) {
+                    reap_child(child);
                 }
                 std::thread::sleep(Duration::from_millis(350));
             }
             if !has_running_comm(&["bluealsa-aplay"]) && std::path::Path::new("/etc/init.d/S53bluealsa-aplay").exists() {
                 let _ = Command::new("sh").args(["/etc/init.d/S53bluealsa-aplay", "start"]).output();
+                let bt_vol = RUNTIME.read().map(|_| 100).unwrap_or(100);
+                crate::speakervol::apply_bluetooth_volume(bt_vol);
             }
             ensure_pairing_agent();
             return Ok("sink".into());

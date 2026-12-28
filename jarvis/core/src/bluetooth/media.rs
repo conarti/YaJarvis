@@ -582,18 +582,23 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
         return;
     };
     let mut monitor = signals();
-    let mut last = None;
+    let mut last: Option<(bool, bool)> = None;
+    let mut announced_connected: Option<bool> = None;
+    let mut disconnect_seen_at: Option<Instant> = None;
+    let mut link_prepared_macs = std::collections::HashSet::<String>::new();
     let mut last_pause = None;
     let mut last_link = None;
     let mut last_monitor_poll: Option<Instant> = None;
     let mut idle = super::adapter::IdleTimer::default();
+    super::disable_hci_sniff(None);
     loop {
         let Some(e) = engine.upgrade() else { break };
         let standalone = e.store.with(|s| s.standalone_no_alice);
         let mut idle_sink = false;
-        let next = if super::is_source_mode() {
+        let next: Option<(Option<Remote>, bool, Vec<(String, bool, bool)>)> = if super::is_source_mode() {
             last_link = None;
-            Some(None)
+            link_prepared_macs.clear();
+            Some((None, false, Vec::new()))
         } else if let Some(reply) =
             query(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"]).await
             && reply.status.success()
@@ -614,6 +619,16 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
             } else {
                 read_remote(&raw, preferred.as_deref())
             };
+            let dev_connected = st.powered && !st.connected.is_empty();
+            let connected_devs: Vec<(String, bool, bool)> = if dev_connected {
+                st.devices
+                    .iter()
+                    .filter(|d| d.connected)
+                    .map(|d| (d.mac.clone(), d.paired, d.trusted))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if st.supported {
                 let link = (st.powered, !st.connected.is_empty());
                 if last_link.replace(link).is_some_and(|prev| prev != link) {
@@ -623,12 +638,43 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                 }
             }
             idle_sink = super::adapter::idle(&st, remote.is_some());
-            Some(remote)
+            let is_conn = dev_connected || remote.is_some();
+            Some((remote, is_conn, connected_devs))
         } else {
             None // transient D-Bus failure, not a disconnect
         };
-        if let Some(next) = next {
-            let connected = next.is_some();
+        if let Some((next, connected, connected_devs)) = next {
+            if !connected {
+                link_prepared_macs.clear();
+            } else {
+                link_prepared_macs.retain(|m| connected_devs.iter().any(|(cm, _, _)| cm == m));
+                for (mac, paired, trusted) in connected_devs {
+                    if link_prepared_macs.insert(mac.clone()) {
+                        let mac_copy = mac.clone();
+                        let set_trust = paired && !trusted;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            super::disable_hci_sniff(Some(&mac_copy));
+                            if set_trust {
+                                let path = format!("/org/bluez/hci0/dev_{}", mac_copy.replace(':', "_"));
+                                let _ = std::process::Command::new("dbus-send")
+                                    .args([
+                                        "--system",
+                                        "--print-reply",
+                                        "--reply-timeout=1500",
+                                        "--dest=org.bluez",
+                                        &path,
+                                        "org.freedesktop.DBus.Properties.Set",
+                                        "string:org.bluez.Device1",
+                                        "string:Trusted",
+                                        "variant:boolean:true",
+                                    ])
+                                    .output();
+                            }
+                        })
+                        .await;
+                    }
+                }
+            }
             let playing = next.as_ref().is_some_and(Remote::active);
             let transport_info = next.as_ref().and_then(|r| {
                 r.transport_volume
@@ -704,27 +750,42 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
             if previous.is_some_and(|(c, _)| c != connected) {
                 e.mic.bluetooth_changed();
             }
-            if let Some((was_connected, was_playing)) = previous
+            /* Задержка 5 с перед сигналом отключения скрывает секундные радиопросадки и автореконнект */
+            let effective_connected = if connected {
+                disconnect_seen_at = None;
+                true
+            } else if announced_connected == Some(true) {
+                let since = *disconnect_seen_at.get_or_insert_with(Instant::now);
+                since.elapsed() < Duration::from_secs(5)
+            } else {
+                disconnect_seen_at = None;
+                false
+            };
+            let prev_announced = announced_connected.replace(effective_connected);
+            if let Some(was_connected) = prev_announced
                 && standalone
                 && !super::is_source_mode()
                 && !e.talking()
                 && !e.player.playing()
                 && !e.timers.is_ringing()
             {
-                if connected != was_connected {
-                    crate::led::station_event(if connected {
+                if effective_connected != was_connected {
+                    crate::led::station_event(if effective_connected {
                         "bluetooth_connected"
                     } else {
                         "bluetooth_disconnected"
                     });
                     if !playing && !e.music.playing() {
-                        e.system_cue(if connected {
+                        e.system_cue(if effective_connected {
                             crate::sounds::Sound::BtOn
                         } else {
                             crate::sounds::Sound::BtOff
                         });
                     }
-                } else if playing && !was_playing && e.store.led_for().bt_music {
+                } else if playing
+                    && !previous.is_some_and(|(_, p)| p)
+                    && e.store.led_for().bt_music
+                {
                     crate::led::station_event("bluetooth_playing");
                 }
             }
@@ -747,7 +808,8 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
         }
         let local_playing = e.music.local_playing();
         let phone_connected = last.is_some_and(|(c, _)| c);
-        let delay = if conflict || (monitor.is_none() && (e.music.playing() || phone_connected)) {
+        let disconnect_pending = disconnect_seen_at.is_some();
+        let delay = if conflict || disconnect_pending || (monitor.is_none() && (e.music.playing() || phone_connected)) {
             Duration::from_millis(350)
         } else if local_playing {
             Duration::from_secs(1)
