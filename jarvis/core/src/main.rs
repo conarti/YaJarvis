@@ -399,7 +399,11 @@ async fn run(f: Flags, store: settings::Store) {
         speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
         speakervol::recover_stale_duck();
         let bt_vol_init = store.with(|s| s.bt_volume);
-        std::thread::spawn(move || speakervol::apply_bluetooth_volume(bt_vol_init));
+        std::thread::spawn(move || {
+            #[cfg(unix)]
+            bluetooth::stereo::heal_dmix_on_boot(bt_vol_init);
+            speakervol::apply_bluetooth_volume(bt_vol_init);
+        });
     }
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();

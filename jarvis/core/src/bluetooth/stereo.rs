@@ -19,21 +19,91 @@ pub(crate) fn is_relay_active() -> bool {
 }
 
 #[cfg(unix)]
-fn stop_system_bluealsa_aplay() {
-    RELAY_ACTIVE.store(true, Ordering::Release);
-    let _ = std::process::Command::new("killall")
-        .args(["-q", "bluealsa-aplay"])
-        .output();
+fn pcm0p_status() -> String {
+    std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap_or_default()
 }
 
 #[cfg(unix)]
-fn restore_system_bluealsa_aplay(bt_vol: i64) {
+fn clear_stale_dmix_ipc_if_closed() {
+    if pcm0p_status().trim() == "closed" {
+        let _ = std::process::Command::new("ipcrm")
+            .args(["-M", "0x00000400", "-M", "0x00000401", "-S", "0x00000400"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+fn prime_bluetooth_dmix_period() {
+    use std::io::Write;
+    let aplay = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
+    /* Один период нулей (1920 байт = 10 мс) переводит slave-таймер Amlogic dmix в RUNNING до старта bluealsa-aplay. */
+    if let Ok(mut child) = std::process::Command::new(aplay)
+        .args(["-q", "-D", "bluetooth", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&[0u8; 7680]);
+        }
+        let deadline = Instant::now() + Duration::from_millis(600);
+        loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn stop_bluealsa_aplay_clean() {
+    let _ = std::process::Command::new("killall")
+        .args(["-q", "-INT", "bluealsa-aplay"])
+        .output();
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(25));
+        if !super::has_running_comm(&["bluealsa-aplay"]) {
+            break;
+        }
+    }
+    if super::has_running_comm(&["bluealsa-aplay"]) {
+        let _ = std::process::Command::new("killall")
+            .args(["-q", "-TERM", "bluealsa-aplay"])
+            .output();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    clear_stale_dmix_ipc_if_closed();
+}
+
+#[cfg(unix)]
+fn stop_system_bluealsa_aplay() {
+    RELAY_ACTIVE.store(true, Ordering::Release);
+    stop_bluealsa_aplay_clean();
+}
+
+#[cfg(unix)]
+pub(crate) fn restore_system_bluealsa_aplay(bt_vol: i64) {
     RELAY_ACTIVE.store(false, Ordering::Release);
     if super::is_source_mode() {
         return;
     }
-    /* Запускаем демон напрямую через start-stop-daemon, минуя S53bluealsa-aplay с его зависающим aplay /dev/zero. */
-    if Path::new("/usr/bin/bluealsa-aplay").exists() {
+    clear_stale_dmix_ipc_if_closed();
+    if pcm0p_status().trim() == "closed" {
+        prime_bluetooth_dmix_period();
+    }
+    /* Запускаем демон напрямую через start-stop-daemon, минуя S53bluealsa-aplay с его бесконечным aplay /dev/zero. */
+    if Path::new("/usr/bin/bluealsa-aplay").exists() && !super::has_running_comm(&["bluealsa-aplay"]) {
         let _ = std::process::Command::new("start-stop-daemon")
             .args([
                 "-S",
@@ -51,6 +121,24 @@ fn restore_system_bluealsa_aplay(bt_vol: i64) {
             ])
             .output();
         crate::speakervol::apply_bluetooth_volume(bt_vol);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn heal_dmix_on_boot(bt_vol: i64) {
+    let st = pcm0p_status();
+    let wedged_prepared = st.contains("state: PREPARED") && st.contains("trigger_time: 0.000000000");
+    if wedged_prepared || st.trim() == "closed" {
+        if wedged_prepared {
+            log::warn!("аудиовыход: обнаружен застрявший в PREPARED буфер dmix, перезапускаю");
+        }
+        stop_bluealsa_aplay_clean();
+        let _ = std::process::Command::new("killall")
+            .args(["-q", "-INT", "aplay"])
+            .output();
+        std::thread::sleep(Duration::from_millis(80));
+        clear_stale_dmix_ipc_if_closed();
+        restore_system_bluealsa_aplay(bt_vol);
     }
 }
 
@@ -228,7 +316,7 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
                                 let _ = l.finish(w).await;
                             }
                             let since = *idle_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_secs(3) {
+                            if since.elapsed() >= Duration::from_millis(400) {
                                 aplay_stdin = None;
                                 aplay_guard = None;
                             }
@@ -253,7 +341,6 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
                                     .stdin(Stdio::piped())
                                     .stdout(Stdio::null())
                                     .stderr(Stdio::null())
-                                    .kill_on_drop(true)
                                     .spawn()
                                 {
                                     Ok(mut child) => {
@@ -294,8 +381,9 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
                 drop(aplay_stdin);
                 drop(aplay_guard);
                 let _ = capture.kill().await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 if engine.upgrade().is_some_and(|e| should_relay(&e)) {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
 

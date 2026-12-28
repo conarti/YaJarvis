@@ -1079,13 +1079,9 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
                 }
                 std::thread::sleep(Duration::from_millis(350));
             }
-            /* Не вызываем S53bluealsa-aplay start: в прошивке станции он запускает бесконечный aplay /dev/zero и блокирует dmix. */
-            if !stereo::is_relay_active() && !has_running_comm(&["bluealsa-aplay"]) && std::path::Path::new("/usr/bin/bluealsa-aplay").exists() {
-                let _ = Command::new("start-stop-daemon")
-                    .args(["-S", "-b", "-x", "/usr/bin/bluealsa-aplay", "-n", "bluealsa-aplay", "--", "-D", "bluetooth", "-M", "disable", "-S"])
-                    .output();
+            if !stereo::is_relay_active() && !has_running_comm(&["bluealsa-aplay"]) {
                 let bt_vol = RUNTIME.read().map(|_| 100).unwrap_or(100);
-                crate::speakervol::apply_bluetooth_volume(bt_vol);
+                stereo::restore_system_bluealsa_aplay(bt_vol);
             }
             ensure_pairing_agent();
             return Ok("sink".into());
@@ -1108,7 +1104,7 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
         }
 
         if aplay_running {
-            let _ = Command::new("killall").args(["-q", "bluealsa-aplay"]).output();
+            let _ = Command::new("killall").args(["-q", "-INT", "bluealsa-aplay"]).output();
         }
 
         for q in chain {
