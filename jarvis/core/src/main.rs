@@ -390,11 +390,15 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let (music, st) = (music.clone(), store.clone());
         speakervol::set_duck_wanted(move || {
-            st.with(|s| s.alice_duck) && music.alice.lock().unwrap().playing() && !music.state().playing
+            st.with(|s| s.alice_duck)
+                && (music.alice.lock().unwrap().playing() || music.phone.playing())
+                && !music.state().playing
         });
         let st = store.clone();
         speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
         speakervol::recover_stale_duck();
+        let bt_vol_init = store.with(|s| s.bt_volume);
+        std::thread::spawn(move || speakervol::apply_bluetooth_volume(bt_vol_init));
     }
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();
@@ -757,6 +761,7 @@ async fn run(f: Flags, store: settings::Store) {
             let (music, host) = (music.clone(), host.clone());
             Box::pin(async move {
                 if music.phone.playing()
+                    && music.phone.volume_percent().is_none()
                     && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
                 {
                     if !speakervol::claim_step(d) { return Some(String::new()); }
@@ -1135,7 +1140,7 @@ async fn run(f: Flags, store: settings::Store) {
                     || buttons::media_grabbed()
                 {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    if app.engine.music.phone.playing() {
+                    if app.engine.music.phone.playing() && app.engine.music.phone.volume_percent().is_none() {
                         let e = app.engine.clone();
                         app.engine.rt.spawn(async move {
                             if let Some(step) = e.music.phone.volume_step(delta).await {

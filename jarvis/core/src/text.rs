@@ -192,6 +192,7 @@ impl Engine {
                     }
                     crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
                         if matches!(va, crate::speakervol::VolumeAction::Step(_))
+                            && self.music.phone.volume_percent().is_none()
                             && let Some(step) = self.music.phone.volume_step(d).await {
                             step.flash(&self.leds);
                             return Ok(step.reply());

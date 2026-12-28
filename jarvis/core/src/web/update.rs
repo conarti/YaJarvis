@@ -68,7 +68,7 @@ pub async fn check(State(app): State<App>) -> Response {
 }
 
 pub async fn install(State(app): State<App>) -> Response {
-    if app.engine.talking() || app.engine.music.playing() {
+    if app.engine.talking() || app.engine.music.local_playing() {
         return bad("Остановите разговор и музыку перед обновлением");
     }
     crate::led::station_event("update_downloading");
@@ -84,7 +84,7 @@ pub struct Upload {
 }
 
 pub async fn upload(State(app): State<App>, Query(input): Query<Upload>, data: Bytes) -> Response {
-    if app.engine.talking() || app.engine.music.playing() {
+    if app.engine.talking() || app.engine.music.local_playing() {
         return bad("Остановите разговор и музыку перед обновлением");
     }
     if input

@@ -63,7 +63,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "city",
         "timezone",
         "volume",
+        "voice_volume",
         "music_volume",
+        "bt_volume",
         "alice_duck",
         "alice_duck_db",
         "lan_only",
@@ -123,6 +125,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
             .into();
+        } else if k == "voice_volume" {
+            let n = v.as_i64().ok_or_else(|| invalid("Громкость голоса должна быть целым числом"))?.clamp(10, 100);
+            out["volume"] = n.into();
+            if let Some(arr) = out["profiles"].as_array_mut() {
+                let active_id = s.active.as_str();
+                if let Some(prof) = arr.iter_mut().find(|p| p["id"].as_str() == Some(active_id)) {
+                    prof["volume"] = n.into();
+                } else if let Some(first) = arr.first_mut() {
+                    first["volume"] = n.into();
+                }
+            }
         } else if k == "bio_thresholds" {
             let map = v.as_object().ok_or_else(|| invalid("Ожидались пороги голоса по ассистентам"))?;
             for (id, value) in map {
@@ -303,6 +316,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
+    next.bt_volume = next.bt_volume.clamp(crate::settings::BT_VOLUME_RANGE.0, crate::settings::BT_VOLUME_RANGE.1);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.limits = next.limits.clamped();
@@ -368,6 +382,10 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     crate::mp3_stream::set_eq(s.music_eq);
     crate::mp3_stream::set_room(s.room_eq);
     crate::bluetooth::sync_settings(&s);
+    if v.get("bt_volume").is_some() {
+        let bt_vol = s.bt_volume;
+        tokio::task::spawn_blocking(move || crate::speakervol::apply_bluetooth_volume(bt_vol));
+    }
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
     }

@@ -6,6 +6,88 @@ use std::time::{Duration, Instant};
 const RESUME: Duration = Duration::from_secs(120);
 const STALE: Duration = Duration::from_secs(8);
 
+#[derive(Default)]
+struct TransportSync {
+    path: Option<String>,
+    device: Option<String>,
+    last_raw: Option<u8>,
+    last_local_write: Option<(u8, Instant)>,
+    softvol_off_for: Option<String>,
+}
+
+static TRANSPORT_SYNC: std::sync::LazyLock<Mutex<TransportSync>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+fn pct_to_bt_raw(pct: i64) -> u8 {
+    ((pct.clamp(0, 100) * 127 + 50) / 100) as u8
+}
+
+fn bt_raw_to_pct(raw: u8) -> i64 {
+    (i64::from(raw.min(127)) * 100 + 63) / 127
+}
+
+/// Синхронизирует локальное изменение громкости колонки (кнопки, панель, голос) обратно в ползунок
+/// подключённого Bluetooth-устройства (Absolute Volume), чтобы оба ползунка всегда совпадали.
+pub(crate) fn notify_local_speaker_volume_pct(pct: i64) {
+    #[cfg(unix)]
+    {
+        if super::is_source_mode() {
+            return;
+        }
+        let target_raw = pct_to_bt_raw(pct);
+        let path = {
+            let mut st = TRANSPORT_SYNC.lock().unwrap();
+            let Some(path) = st.path.clone() else { return };
+            if st.last_raw.is_some_and(|cur| (i16::from(cur) - i16::from(target_raw)).abs() <= 1) {
+                st.last_local_write = Some((target_raw, Instant::now()));
+                return;
+            }
+            st.last_raw = Some(target_raw);
+            st.last_local_write = Some((target_raw, Instant::now()));
+            path
+        };
+        std::thread::spawn(move || {
+            let value = format!("variant:uint16:{target_raw}");
+            let _ = std::process::Command::new("dbus-send")
+                .args([
+                    "--system",
+                    "--print-reply",
+                    "--reply-timeout=900",
+                    "--dest=org.bluez",
+                    &path,
+                    "org.freedesktop.DBus.Properties.Set",
+                    "string:org.bluez.MediaTransport1",
+                    "string:Volume",
+                    &value,
+                ])
+                .output();
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = pct;
+}
+
+#[cfg(unix)]
+async fn disable_bluealsa_sink_softvol(device_path: &str) {
+    let Some(dev_tail) = device_path.strip_prefix("/org/bluez/") else { return };
+    let pcm_path = format!("/org/bluealsa/{dev_tail}/a2dpsnk/source");
+    let _ = tokio::process::Command::new("dbus-send")
+        .kill_on_drop(true)
+        .args([
+            "--system",
+            "--print-reply",
+            "--reply-timeout=900",
+            "--dest=org.bluealsa",
+            &pcm_path,
+            "org.freedesktop.DBus.Properties.Set",
+            "string:org.bluealsa.PCM1",
+            "string:SoftVolume",
+            "variant:boolean:false",
+        ])
+        .output()
+        .await;
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -506,7 +588,73 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
         if let Some(next) = next {
             let connected = next.is_some();
             let playing = next.as_ref().is_some_and(Remote::active);
+            let transport_info = next.as_ref().and_then(|r| {
+                r.transport_volume
+                    .as_ref()
+                    .map(|(tpath, raw)| (r.device.clone(), tpath.clone(), *raw))
+            });
             e.music.phone.0.lock().unwrap().update(next, Instant::now());
+            if let Some((dev_path, tpath, raw)) = transport_info {
+                let mut need_softvol_off = false;
+                let mut remote_pct_change: Option<i64> = None;
+                let mut push_station_to_bt: Option<i64> = None;
+                {
+                    let mut st = TRANSPORT_SYNC.lock().unwrap();
+                    let first_for_transport = st.path.as_deref() != Some(tpath.as_str());
+                    if st.softvol_off_for.as_deref() != Some(dev_path.as_str()) || first_for_transport {
+                        st.softvol_off_for = Some(dev_path.clone());
+                        need_softvol_off = true;
+                    }
+                    st.device = Some(dev_path.clone());
+                    st.path = Some(tpath);
+                    let echoed_local = st.last_local_write.is_some_and(|(wraw, at)| {
+                        at.elapsed() < Duration::from_millis(1800)
+                            && (i16::from(wraw) - i16::from(raw)).abs() <= 2
+                    });
+                    if first_for_transport {
+                        /* При первом подключении транспорта выравниваем ползунок источника с текущей громкостью колонки */
+                        st.last_raw = Some(raw);
+                        if let Some(cur_pct) = crate::speakervol::speaker_percent() {
+                            let want_raw = pct_to_bt_raw(cur_pct);
+                            if (i16::from(want_raw) - i16::from(raw)).abs() > 2 {
+                                push_station_to_bt = Some(cur_pct);
+                            }
+                        }
+                    } else if st.last_raw != Some(raw) {
+                        st.last_raw = Some(raw);
+                        if !echoed_local {
+                            remote_pct_change = Some(bt_raw_to_pct(raw));
+                        }
+                    }
+                }
+                if need_softvol_off {
+                    disable_bluealsa_sink_softvol(&dev_path).await;
+                    let bt_vol = e.store.with(|s| s.bt_volume);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::speakervol::apply_bluetooth_volume(bt_vol);
+                    })
+                    .await;
+                }
+                if let Some(cur_pct) = push_station_to_bt {
+                    notify_local_speaker_volume_pct(cur_pct);
+                } else if let Some(pct) = remote_pct_change {
+                    let leds = e.leds.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if crate::speakervol::set_volume_from_bluetooth_pct(pct).is_ok() {
+                            leds.flash_volume(((pct + 5) / 10).clamp(0, 10));
+                        }
+                    })
+                    .await;
+                }
+            } else {
+                let mut st = TRANSPORT_SYNC.lock().unwrap();
+                st.path = None;
+                st.last_raw = None;
+                if !connected {
+                    st.device = None;
+                    st.softvol_off_for = None;
+                }
+            }
             let previous = last.replace((connected, playing));
             if playing && !previous.is_some_and(|(_, p)| p) {
                 e.music.cancel_voice_resume();

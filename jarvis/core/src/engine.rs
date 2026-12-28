@@ -2854,6 +2854,7 @@ impl Engine {
     /// Шаг громкости колонки голосом: через Алису, если она есть, иначе напрямую, со щелчком.
     fn apply_volume_step(&self, delta: i64) {
         if self.music.phone.playing()
+            && self.music.phone.volume_percent().is_none()
             && let Some(step) = self.rt.block_on(self.music.phone.volume_step(delta)) {
             step.flash(&self.leds);
             return;
@@ -5228,6 +5229,7 @@ impl Engine {
                     // тот же шаг мог уже сделать встроенный распознаватель — второй раз не шагаем
                     if crate::speakervol::claim_step(d) {
                         if matches!(va, crate::speakervol::VolumeAction::Step(_))
+                            && self.music.phone.volume_percent().is_none()
                             && let Some(step) = rt.block_on(self.music.phone.volume_step(d)) {
                             step.flash(&self.leds);
                         } else {

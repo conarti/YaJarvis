@@ -74,12 +74,25 @@ pub fn alarm_ramp_master_pct(elapsed_s: f64, fade_in_s: u16, target_level: u8) -
 }
 
 pub fn master_level_from_pct(pct: i64) -> f64 {
-    volume_table()
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, p)| (p - pct).abs())
-        .map(|(i, _)| i as f64)
-        .unwrap_or(4.0)
+    let table = volume_table();
+    if pct <= table[0] {
+        return 0.0;
+    }
+    if pct >= table[10] {
+        return 10.0;
+    }
+    for i in 0..10 {
+        let p0 = table[i];
+        let p1 = table[i + 1];
+        if (p0..=p1).contains(&pct) {
+            if p1 == p0 {
+                return i as f64;
+            }
+            let frac = (pct - p0) as f64 / (p1 - p0) as f64;
+            return ((i as f64 + frac) * 2.0).round() / 2.0;
+        }
+    }
+    4.0
 }
 
 #[derive(Default)]
@@ -286,9 +299,11 @@ pub fn step_volume_fine(dir: i64) -> f64 {
     *LIVE_VOL.lock().unwrap() = Some((next, Instant::now()));
     crate::vqe_ctl::set_volume(rounded);
     *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
-    log::info!("громкость колонки: {:.0}%", next * 10.0);
+    let pct_100 = (next * 10.0).round() as i64;
+    log::info!("громкость колонки: {pct_100}%");
     drop(_write);
-    crate::multiroom::house::on_local_volume_changed((next * 10.0).round() as i64);
+    crate::bluetooth::media::notify_local_speaker_volume_pct(pct_100);
+    crate::multiroom::house::on_local_volume_changed(pct_100);
     next
 }
 
@@ -331,6 +346,8 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
     crate::vqe_ctl::set_volume(rounded);
     *FINE.lock().unwrap() = Some((level, master_percent().unwrap_or(master)));
     log::info!("громкость колонки: {pct}%");
+    drop(_write);
+    crate::bluetooth::media::notify_local_speaker_volume_pct(pct);
     Ok(pct)
 }
 
@@ -363,8 +380,63 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
     }
     drop(last);
     drop(_write);
+    crate::bluetooth::media::notify_local_speaker_volume_pct(pct);
     crate::multiroom::house::on_local_volume_changed(pct);
     Ok(level)
+}
+
+/// Применить громкость 0..100, пришедшую с подключённого Bluetooth-устройства (Absolute Volume),
+/// напрямую в общий регулятор Master без обратной отправки в Bluetooth.
+pub fn set_volume_from_bluetooth_pct(pct: i64) -> Result<(), String> {
+    let pct = pct.clamp(0, 100);
+    let level = pct as f64 / 10.0;
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() {
+        return Ok(());
+    }
+    if is_alice_available() {
+        let lvl = level.round() as i64;
+        apply_volume_level(lvl)?;
+        return Ok(());
+    }
+    /* Если сейчас активен ducking под разговор, обновляем целевой уровень возврата, не срывая приглушение */
+    let master = direct_master_pct_f(level);
+    {
+        let mut duck = DUCK.lock().unwrap();
+        if let Some(d) = duck.as_mut() && d.rising.is_none() {
+            d.pre_pct = master;
+            d.pre_level = level;
+            save_duck_marker(d.pre_pct, d.ducked_pct);
+            let rounded = level.round() as i64;
+            save_volume(rounded);
+            *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+            crate::vqe_ctl::set_volume(rounded);
+            return Ok(());
+        }
+    }
+    let applied = amixer_set_read(&format!("{master}%"))?;
+    let rounded = level.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((level, applied.unwrap_or(master)));
+    let mut last = FINE_LOG.lock().unwrap();
+    if *last != Some(pct) {
+        *last = Some(pct);
+        log::info!("громкость колонки (Bluetooth): {pct}%");
+    }
+    drop(last);
+    drop(_write);
+    crate::multiroom::house::on_local_volume_changed(pct);
+    Ok(())
+}
+
+/// Выставить уровень ALSA-регулятора `Bluetooth Master` (10..100%).
+/// По умолчанию 100% = 0 дБ (убирает заводское занижение -3 дБ на Станции Миди).
+pub fn apply_bluetooth_volume(pct: i64) {
+    let pct = pct.clamp(10, 100);
+    let _ = run_amixer(&["sset", "Bluetooth Master", &format!("{pct}%")]);
 }
 
 static FINE_LOG: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
@@ -389,6 +461,7 @@ pub fn step_volume(dir: i64) -> i64 {
     }
     log::info!("громкость колонки: {next}");
     drop(_write);
+    crate::bluetooth::media::notify_local_speaker_volume_pct(next * 10);
     crate::multiroom::house::on_local_volume_changed(next * 10);
     next
 }
@@ -1487,6 +1560,7 @@ pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
     let _write = VOLUME_WRITE.lock().unwrap();
     apply_volume_level(clamped)?;
     drop(_write);
+    crate::bluetooth::media::notify_local_speaker_volume_pct(clamped * 10);
     crate::multiroom::house::on_local_volume_changed(clamped * 10);
     Ok(())
 }
@@ -1619,7 +1693,7 @@ pub fn speaker_level() -> f64 {
             let p = master_percent();
             let mut v = VOL.lock().unwrap();
             if let Some(p) = p {
-                v.pct = Some(p as f64 / 10.0);
+                v.pct = Some(master_level_from_pct(p));
             }
             v.pct_at = Some(Instant::now());
             v.pct_busy = false;

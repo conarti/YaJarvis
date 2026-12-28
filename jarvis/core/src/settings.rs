@@ -923,6 +923,9 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
 
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
+pub const DEFAULT_BT_VOLUME: i64 = 100;
+pub const BT_VOLUME_RANGE: (i64, i64) = (10, 100);
+fn default_bt_volume() -> i64 { DEFAULT_BT_VOLUME }
 pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
 /// Допустимая глубина приглушения музыки Алисы, дБ.
 pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
@@ -1027,6 +1030,8 @@ pub struct Settings {
     pub volume: i64,
     #[serde(default = "default_music_volume")]
     pub music_volume: i64,
+    #[serde(default = "default_bt_volume")]
+    pub bt_volume: i64,
     /// Приглушать музыку Алисы, пока идёт разговор с Джарвисом.
     #[serde(default = "default_alice_duck")]
     pub alice_duck: bool,
@@ -1221,6 +1226,7 @@ impl Default for Settings {
             alarm_prep: AlarmPrep::default(),
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
+            bt_volume: DEFAULT_BT_VOLUME,
             alice_duck: true,
             alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,

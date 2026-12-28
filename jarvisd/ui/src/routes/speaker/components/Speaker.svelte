@@ -48,6 +48,28 @@
     },
   ];
 
+  const voiceBalanceRange = {
+    key: "voice_volume",
+    label: "Баланс голоса",
+    min: 10,
+    max: 100,
+    step: 5,
+    hint: "Насколько голос громче или тише музыки и Bluetooth при текущей общей громкости колонки.",
+    format: (value) => `${value}%`,
+    message: "Баланс голоса сохранён",
+  };
+
+  const btVolumeRange = {
+    key: "bt_volume",
+    label: "Уровень Bluetooth",
+    min: 10,
+    max: 100,
+    step: 5,
+    hint: "Уровень входящего звука по Bluetooth (100% = 0 дБ без ослабления). Общая громкость синхронизирована с устройством.",
+    format: (value) => `${value}%`,
+    message: "Уровень Bluetooth сохранён",
+  };
+
   const musicVolumeRange = {
     key: "music_volume",
     label: "Громкость музыки",
@@ -242,6 +264,10 @@
   let state = $state.raw(S);
   let rangesInEdit = $state({});
   let settings = $derived(state.settings);
+  let activeVoiceVolume = $derived.by(() => {
+    const prof = (state.profiles || []).find((p) => p.id === state.active) || state.profiles?.[0];
+    return (prof?.volume > 0 ? prof.volume : settings.volume) || 40;
+  });
   let word = $derived(settings.wake_word || "Джарвис");
   let timezone = $derived(settings.timezone || "UTC");
   let language = $derived(settings.language ?? "ru");
@@ -749,15 +775,29 @@
 
 {#snippet hearingFields()}
   <div class="f">
+    <label for={"speaker-" + voiceBalanceRange.key}>{voiceBalanceRange.label}</label>
+    <SettingRange id={"speaker-" + voiceBalanceRange.key} label={voiceBalanceRange.label} min={voiceBalanceRange.min} max={voiceBalanceRange.max} step={voiceBalanceRange.step}
+      value={activeVoiceVolume} format={voiceBalanceRange.format} disabled={pending.has(voiceBalanceRange.key)}
+      onchange={(value) => saveRange(voiceBalanceRange, value)} />
+    {#if voiceBalanceRange.hint}<small>{voiceBalanceRange.hint}</small>{/if}
+  </div>
+  <div class="f">
+    <label for={"speaker-" + btVolumeRange.key}>{btVolumeRange.label}</label>
+    <SettingRange id={"speaker-" + btVolumeRange.key} label={btVolumeRange.label} min={btVolumeRange.min} max={btVolumeRange.max} step={btVolumeRange.step}
+      value={settings[btVolumeRange.key] ?? 100} format={btVolumeRange.format} disabled={pending.has(btVolumeRange.key)}
+      onchange={(value) => saveRange(btVolumeRange, value)} />
+    {#if btVolumeRange.hint}<small>{btVolumeRange.hint}</small>{/if}
+  </div>
+  <div class="f">
     <label for={"speaker-" + musicVolumeRange.key}>{musicVolumeRange.label}</label>
     <SettingRange id={"speaker-" + musicVolumeRange.key} label={musicVolumeRange.label} min={musicVolumeRange.min} max={musicVolumeRange.max} step={musicVolumeRange.step}
       value={settings[musicVolumeRange.key] ?? 50} format={musicVolumeRange.format} disabled={pending.has(musicVolumeRange.key)}
       onchange={(value) => saveRange(musicVolumeRange, value)} />
     {#if musicVolumeRange.hint}<small>{musicVolumeRange.hint}</small>{/if}
   </div>
-  {@render toggle("Приглушать музыку Алисы при разговоре", "alice_duck", settings.alice_duck !== false,
-    (value) => saveToggle("alice_duck", value, "Музыка Алисы будет приглушаться при разговоре", "Музыка Алисы больше не приглушается"),
-    "Когда играет музыка Алисы и вы зовёте Джарвиса, громкость колонки на время разговора уменьшается. Голос Джарвиса остаётся прежним.")}
+  {@render toggle("Приглушать внешний звук и Bluetooth при разговоре", "alice_duck", settings.alice_duck !== false,
+    (value) => saveToggle("alice_duck", value, "Внешний звук и Bluetooth будут приглушаться при разговоре", "Приглушение при разговоре выключено"),
+    "Когда играет музыка или звук по Bluetooth и вы обращаетесь к колонке, фон плавно приглушается на время диалога, а голос звучит отчётливо.")}
   <div class="f" class:off={settings.alice_duck === false}>
     <label for={"speaker-" + aliceDuckRange.key}>{aliceDuckRange.label}</label>
     <SettingRange id={"speaker-" + aliceDuckRange.key} label={aliceDuckRange.label} min={aliceDuckRange.min} max={aliceDuckRange.max} step={aliceDuckRange.step}

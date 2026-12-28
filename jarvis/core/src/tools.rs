@@ -816,7 +816,7 @@ impl Tools {
     }
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
-        let mut defs = vec![def("set_speaker_volume")];
+        let mut defs = vec![def("set_speaker_volume"), def("set_voice_volume")];
         if crate::hardware::has_battery() {
             defs.push(def("get_battery_status"));
         }
@@ -1067,18 +1067,44 @@ impl Tools {
             };
         }
         if name == "set_speaker_volume" {
-            // Без уровня это вопрос «какая громкость?»: только читаем, ничего не меняя.
-            if a.get("level").is_none_or(Value::is_null) {
+            let act = a.get("action").and_then(Value::as_str).unwrap_or("");
+            if act == "get" || a.get("level").is_none_or(Value::is_null) {
                 return tokio::task::spawn_blocking(crate::speakervol::speaker_volume).await.ok().flatten()
-                    .map_or_else(|| "Не удалось узнать громкость.".into(), |n| format!("Сейчас громкость колонки {n} из 10."));
+                    .map_or_else(|| "Не удалось узнать громкость.".into(), |n| format!("Сейчас общая громкость колонки {n} из 10."));
             }
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
             };
             return match tokio::task::spawn_blocking(move || crate::speakervol::set_alice_volume(level)).await {
-                Ok(Ok(())) => format!("Громкость колонки {level} из 10."),
+                Ok(Ok(())) => format!("Общая громкость колонки {level} из 10."),
                 Ok(Err(err)) => format!("Не удалось изменить громкость: {err}"),
                 Err(_) => "Не удалось изменить громкость.".into(),
+            };
+        }
+        if name == "set_voice_volume" {
+            let act = a.get("action").and_then(Value::as_str).unwrap_or("");
+            if act == "get" || a.get("percent").is_none_or(Value::is_null) {
+                let cur = self.store.voice_volume();
+                return format!("Сейчас баланс громкости голоса {cur}% (диапазон 10..100%).");
+            }
+            let Some(raw_pct) = a["percent"].as_i64() else {
+                return "Укажите баланс громкости голоса в процентах от 10 до 100.".into();
+            };
+            let pct = ((raw_pct.clamp(10, 100) + 2) / 5 * 5).clamp(10, 100);
+            let dialog_id = self.store.dialog_profile_id();
+            let res = self.store.update(|s| -> Result<(), std::io::Error> {
+                s.volume = pct;
+                let target_id = dialog_id.as_deref().unwrap_or(s.active.as_str());
+                if let Some(p) = s.profiles.iter_mut().find(|p| p.id == target_id) {
+                    p.volume = pct;
+                } else if let Some(first) = s.profiles.first_mut() {
+                    first.volume = pct;
+                }
+                Ok(())
+            });
+            return match res {
+                Ok(()) => format!("Баланс громкости голоса установлен на {pct}%."),
+                Err(e) => format!("Не удалось сохранить громкость голоса: {e}"),
             };
         }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
