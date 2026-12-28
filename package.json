@@ -13,7 +13,10 @@
   "scripts": {
     "build": "npm run build:installer && npm run build:panel",
     "build:installer": "vite build --mode installer",
-    "build:panel": "cd jarvisd/ui && vite build"
+    "build:panel": "cd jarvisd/ui && vite build",
+    "build:firmware": "./scripts/build-midi.sh",
+    "deploy": "./scripts/deploy-all.sh",
+    "ship": "./scripts/ship.sh"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "4.0.1",

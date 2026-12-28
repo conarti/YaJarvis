@@ -2,7 +2,10 @@
 set -eo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOST="${JARVIS_HOST:-http://192.168.0.129:8080}"
+if [ -z "${JARVIS_HOST:-}" ]; then
+  exec "$ROOT/scripts/deploy-all.sh" "$@"
+fi
+HOST="$JARVIS_HOST"
 BIN="${1:-$ROOT/dist/jarvisd-latest-arm64}"
 
 if [ ! -f "$BIN" ]; then
