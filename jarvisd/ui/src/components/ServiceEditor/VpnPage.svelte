@@ -152,6 +152,14 @@
         <VpnSwitch id={serviceId} {label} state={snapshot} {action} describe={false} />
       {/each}
     </div>
+    {#if snapshot.vpn_plugins?.length}
+      <h3 class="vpn-subhead">Плагины</h3>
+      <div class="vpn-list">
+        {#each snapshot.vpn_plugins as p (p.id)}
+          <VpnSwitch id={p.id} label={p.name} state={snapshot} {action} describe={false} />
+        {/each}
+      </div>
+    {/if}
   </div>
 </section>
 
@@ -183,6 +191,7 @@
   .vpn-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .vpn-actions small { font-size: 12.5px; color: var(--fg2); }
   .vpn-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); column-gap: 32px; }
+  .vpn-subhead { margin: 16px 0 4px; font-size: 13px; font-weight: 600; color: var(--fg2); }
   .vpn-list :global(.vpn-sw) { min-height: 44px; }
   .vpn-net { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 32px; }
   .vpn-net .nr { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--soft-line); font-size: 13.5px; }

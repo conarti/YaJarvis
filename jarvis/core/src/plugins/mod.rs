@@ -729,7 +729,7 @@ fn parse_command_value(value: Value) -> CommandOutcome {
 
 /// Что ядро даёт плагинам.
 pub struct Hooks {
-    pub network: Box<dyn Fn() -> Value + Send + Sync>,
+    pub network: Box<dyn Fn(&str) -> Value + Send + Sync>,
     /// Сервисы ядра для плагина: (id, method, params) → ответ.
     pub request: Box<dyn Fn(String, String, Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
     /// Событие плагина; "exit" — процесс завершился.
@@ -748,7 +748,7 @@ pub struct Hooks {
 impl Default for Hooks {
     fn default() -> Self {
         Hooks {
-            network: Box::new(|| json!({})),
+            network: Box::new(|_| json!({})),
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),

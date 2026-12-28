@@ -458,7 +458,7 @@ export async function serviceAction(t, root, redraw) {
     const svc = t.dataset.vpn;
     const isCheck = t.type === "checkbox";
     const on = isCheck ? t.checked : t.value === "true";
-    try { await api("PUT", "/api/settings", { vpn: { [svc]: on } }); delete CONN.net[svc]; await redraw(); toast(`${VPN_NAMES.find(([id]) => id === svc)?.[1] || svc}: ${on ? "через VPN" : "напрямую"}`); }
+    try { await api("PUT", "/api/settings", { vpn: { [svc]: on } }); delete CONN.net[svc]; await redraw(); const label = VPN_NAMES.find(([id]) => id === svc)?.[1] || S.vpn_plugins?.find((p) => p.id === svc)?.name || svc; toast(`${label}: ${on ? "через VPN" : "напрямую"}`); }
     catch (err) { if (isCheck) t.checked = !on; else t.value = String(!on); toast(err.message, true); }
     return;
   }

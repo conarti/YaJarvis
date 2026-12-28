@@ -198,9 +198,29 @@ fn decode_sub_base64(text: &str) -> Option<String> {
 }
 
 fn is_other_scheme(line_lower: &str) -> bool {
-    ["vmess://", "trojan://", "ss://", "ssr://", "hy2://", "hysteria2://", "hysteria://", "tuic://", "wireguard://", "wg://"]
+    ["vmess://", "trojan://", "ss://", "ssr://", "hysteria://", "tuic://", "wireguard://", "wg://"]
         .iter()
         .any(|p| line_lower.starts_with(p))
+}
+
+fn is_non_proxy_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.to_ascii_lowercase().as_str(),
+        "freedom" | "blackhole" | "dns" | "loopback"
+    )
+}
+
+fn has_proxy_outbound(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("outbounds")
+        .and_then(Value::as_array)
+        .is_some_and(|outbounds| {
+            outbounds.iter().any(|ob| {
+                ob.get("protocol")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty() && !is_non_proxy_protocol(p))
+            })
+        })
 }
 
 pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
@@ -212,6 +232,41 @@ pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
     if trimmed.is_empty() {
         return Err("Подписка пустая".into());
     }
+
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
+            let mut links = Vec::new();
+            let mut seen = BTreeSet::new();
+            match json_val {
+                Value::Array(items) => {
+                    for item in items {
+                        if item.as_object().is_some_and(has_proxy_outbound)
+                            && let Ok(compact) = serde_json::to_string(&item)
+                            && seen.insert(compact.clone())
+                        {
+                            links.push(compact);
+                            if links.len() >= MAX_NODES_PER_SUB {
+                                break;
+                            }
+                        }
+                    }
+                    if !links.is_empty() {
+                        return Ok(ParsedSubscription { links, skipped_other: 0 });
+                    }
+                }
+                Value::Object(map) => {
+                    if has_proxy_outbound(&map)
+                        && let Ok(compact) = serde_json::to_string(&Value::Object(map))
+                    {
+                        links.push(compact);
+                        return Ok(ParsedSubscription { links, skipped_other: 0 });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let expanded = if contains_proxy_scheme(trimmed) {
         trimmed.to_string()
     } else if let Some(decoded) = decode_sub_base64(trimmed) {
@@ -229,11 +284,15 @@ pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("vless://") {
-            let normalized = if line.starts_with("vless://") {
+        let accepted_scheme = ["vless://", "hysteria2://", "hy2://"]
+            .iter()
+            .find(|s| lower.starts_with(**s))
+            .copied();
+        if let Some(scheme) = accepted_scheme {
+            let normalized = if line.starts_with(scheme) {
                 line.to_string()
             } else {
-                format!("vless://{}", &line["vless://".len()..])
+                format!("{scheme}{}", &line[scheme.len()..])
             };
             if seen.insert(normalized.clone()) {
                 links.push(normalized);
@@ -247,9 +306,9 @@ pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
     }
     if links.is_empty() {
         return Err(if skipped_other > 0 {
-            format!("В подписке нет ссылок vless:// (найдены только другие протоколы: {skipped_other})")
+            format!("В подписке нет поддерживаемых ссылок (найдены только другие протоколы: {skipped_other})")
         } else {
-            "В подписке не найдено ни одной ссылки vless://".into()
+            "В подписке не найдено ни одной поддерживаемой ссылки VPN".into()
         });
     }
     Ok(ParsedSubscription { links, skipped_other })
@@ -366,10 +425,6 @@ pub async fn fetch_subscription(
     Ok((default_name, title, parsed))
 }
 
-/// Клиенты, под которых панели (Remnawave, Marzban и подобные) охотно отдают список
-/// ссылок. Незнакомому User-Agent часть панелей отвечает 403 или страницей для браузера.
-const SUB_CLIENT_AGENTS: [&str; 2] = ["v2rayNG/1.10.5", "Happ/3.2.1"];
-
 /// Ответ похож на отказ незнакомому клиенту, а не на неверную ссылку или сбой сети.
 fn rejected_client(err: &str) -> bool {
     ["401", "403", "404", "406"].iter().any(|code| err.ends_with(&format!("ответил {code}")))
@@ -393,14 +448,16 @@ async fn fetch_as_clients(
     url: &reqwest::Url,
     headers: Option<&SubHeaders>,
 ) -> Result<(Option<String>, ParsedSubscription), (bool, String)> {
+    let v2rayng = format!("v2rayNG/1.10.5 (YaJarvis/{})", crate::version());
     let own = format!("YaJarvis/{}", crate::version());
+    let agents = [v2rayng.as_str(), "Happ/3.2.1", own.as_str()];
     let mut first: Option<String> = None;
-    for agent in std::iter::once(own.as_str()).chain(SUB_CLIENT_AGENTS) {
+    for agent in agents {
         let client = build_client(tunnel, agent).map_err(|e| (false, e))?;
         let err = match send_fetch(&client, url, headers).await {
             Ok((title, body)) => match parse_body(&body) {
                 Ok(parsed) => {
-                    if agent != own {
+                    if agent != v2rayng.as_str() {
                         log::info!("VPN-подписка: сервер отдал список только как {agent}");
                     }
                     return Ok((title, parsed));
@@ -474,6 +531,54 @@ pub fn effective_link(link: &str, fingerprint: crate::settings::SubscriptionFing
         Chrome => "chrome",
         Firefox => "firefox",
     };
+    let trimmed = link.trim_start();
+    if trimmed.starts_with('{') {
+        let Ok(mut val) = serde_json::from_str::<Value>(trimmed) else {
+            return link.into();
+        };
+        let Some(outbounds) = val.get_mut("outbounds").and_then(Value::as_array_mut) else {
+            return link.into();
+        };
+        let primary_idx = outbounds
+            .iter()
+            .position(|ob| {
+                ob.get("tag").and_then(Value::as_str) == Some("proxy")
+                    && ob
+                        .get("protocol")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| !p.is_empty() && !is_non_proxy_protocol(p))
+            })
+            .or_else(|| {
+                outbounds.iter().position(|ob| {
+                    ob.get("protocol")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| !p.is_empty() && !is_non_proxy_protocol(p))
+                })
+            });
+        let Some(idx) = primary_idx else {
+            return link.into();
+        };
+        let Some(stream) = outbounds[idx].get_mut("streamSettings").and_then(Value::as_object_mut) else {
+            return link.into();
+        };
+        let is_reality = stream
+            .get("security")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("reality"));
+        if !is_reality {
+            return link.into();
+        }
+        let reality = stream
+            .entry("realitySettings".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = reality.as_object_mut() {
+            obj.insert("fingerprint".into(), Value::String(fp.into()));
+            if let Ok(serialized) = serde_json::to_string(&val) {
+                return serialized.into();
+            }
+        }
+        return link.into();
+    }
     let Ok(mut url) = reqwest::Url::parse(link) else { return link.into() };
     if url.scheme() != "vless"
         || !url.query_pairs().any(|(key, value)| key == "security" && value.eq_ignore_ascii_case("reality"))
@@ -1582,5 +1687,152 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
             assert!(!model.is_empty());
             assert!(model.chars().all(|ch| ch.is_ascii() && !ch.is_control()));
         }
+    }
+
+    #[test]
+    fn parses_xray_json_array_and_single_object_subscriptions() {
+        let array_json = serde_json::json!([
+            {
+                "remarks": "DE Reality",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": {
+                            "vnext": [{
+                                "address": "de.example.org",
+                                "port": 443,
+                                "users": [{"id": "secret-uuid-vless-1234"}]
+                            }]
+                        },
+                        "streamSettings": {
+                            "network": "raw",
+                            "security": "reality",
+                            "realitySettings": {
+                                "serverName": "www.microsoft.com",
+                                "fingerprint": "safari"
+                            }
+                        }
+                    },
+                    {"tag": "direct", "protocol": "freedom"}
+                ]
+            },
+            {
+                "remarks": "NL Hysteria2",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": {
+                            "address": "nl-hy2.example.org",
+                            "port": 8443,
+                            "auth": "super-secret-hy2-auth"
+                        },
+                        "streamSettings": {
+                            "tlsSettings": {"serverName": "cdn.example.org"}
+                        }
+                    },
+                    {"tag": "direct", "protocol": "freedom"}
+                ]
+            },
+            {
+                "remarks": "Only Direct",
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            }
+        ]);
+        let raw = serde_json::to_vec_pretty(&array_json).unwrap();
+        let parsed = parse_body(&raw).unwrap();
+        assert_eq!(parsed.links.len(), 2);
+        assert_eq!(parsed.skipped_other, 0);
+        assert!(parsed.links.iter().all(|l| l.starts_with('{') && !l.contains('\n')));
+
+        let n0 = parse_node_fallback(&parsed.links[0]);
+        assert_eq!(n0.name, "DE Reality");
+        assert_eq!(n0.host, "de.example.org");
+        assert_eq!(n0.port, 443);
+        assert_eq!(n0.network, "tcp");
+        assert_eq!(n0.security, "reality");
+        assert_eq!(n0.sni, "www.microsoft.com");
+
+        let n1 = parse_node_fallback(&parsed.links[1]);
+        assert_eq!(n1.name, "NL Hysteria2");
+        assert_eq!(n1.host, "nl-hy2.example.org");
+        assert_eq!(n1.port, 8443);
+        assert_eq!(n1.network, "hysteria2");
+        assert_eq!(n1.security, "tls");
+        assert_eq!(n1.sni, "cdn.example.org");
+
+        // Single JSON object
+        let single_raw = serde_json::to_vec(&array_json[0]).unwrap();
+        let single = parse_body(&single_raw).unwrap();
+        assert_eq!(single.links.len(), 1);
+        assert_eq!(single.links[0], parsed.links[0]);
+    }
+
+    #[test]
+    fn effective_link_updates_fingerprint_on_xray_json_reality() {
+        use crate::settings::SubscriptionFingerprint::*;
+        let xray = serde_json::json!({
+            "remarks": "DE Reality",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "de.example.org", "port": 443, "users": [{"id": "uuid-1"}]}]},
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {"serverName": "example.com", "fingerprint": "safari"}
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        assert_eq!(effective_link(&xray, Original), xray);
+
+        let chrome = effective_link(&xray, Chrome);
+        let chrome_val: Value = serde_json::from_str(&chrome).unwrap();
+        assert_eq!(
+            chrome_val["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"],
+            "chrome"
+        );
+
+        let firefox = effective_link(&xray, Firefox);
+        let ff_val: Value = serde_json::from_str(&firefox).unwrap();
+        assert_eq!(
+            ff_val["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"],
+            "firefox"
+        );
+
+        let tls_xray = serde_json::json!({
+            "remarks": "TLS",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "streamSettings": {"network": "ws", "security": "tls"}
+                }
+            ]
+        })
+        .to_string();
+        assert_eq!(effective_link(&tls_xray, Chrome), tls_xray);
+    }
+
+    #[test]
+    fn parses_hysteria2_and_hy2_links_and_normalizes_scheme() {
+        let plain = "\
+HYSTERIA2://secret-pass@hy2.example.org:8443?sni=edge.example.org#HY2%20Fast
+HY2://another-pass@hy2b.example.org?peer=peer.example.org#Short%20HY2
+vless://11111111-1111-1111-1111-111111111111@vless.example.org:443?type=tcp&security=tls#VLESS
+vmess://eyJhZGQiOiIxIn0=
+trojan://pass@de.example.org:443
+";
+        let parsed = parse_body(plain.as_bytes()).unwrap();
+        assert_eq!(parsed.links.len(), 3);
+        assert_eq!(parsed.skipped_other, 2);
+        assert!(parsed.links[0].starts_with("hysteria2://"));
+        assert!(parsed.links[1].starts_with("hy2://"));
+        assert!(parsed.links[2].starts_with("vless://"));
     }
 }

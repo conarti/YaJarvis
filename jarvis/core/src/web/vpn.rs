@@ -285,12 +285,80 @@ pub async fn test_net(State(app): State<App>, body: Bytes) -> Response {
     super::reply(StatusCode::OK, Value::Object(out))
 }
 
-fn sanitize_sub_error(err: String, url: &str) -> String {
-    if url.len() >= 6 && err.contains(url) {
-        err.replace(url, "[REDACTED]")
-    } else {
-        err
+fn collect_json_secrets(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "id" | "auth" | "password" | "privatekey" | "publickey" | "shortid" | "uuid" | "token" | "key"
+                ) {
+                    if let Some(s) = v.as_str()
+                        && s.len() >= 4
+                    {
+                        out.push(s.to_string());
+                    }
+                } else {
+                    collect_json_secrets(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_secrets(item, out);
+            }
+        }
+        _ => {}
     }
+}
+
+fn sanitize_sub_error(mut err: String, url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.len() >= 6 && err.contains(trimmed) {
+        err = err.replace(trimmed, "[REDACTED]");
+    }
+    if url.len() >= 6 && err.contains(url) {
+        err = err.replace(url, "[REDACTED]");
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let mut secrets = Vec::new();
+            collect_json_secrets(&val, &mut secrets);
+            for secret in secrets {
+                if err.contains(&secret) {
+                    err = err.replace(&secret, "[REDACTED]");
+                }
+            }
+        }
+    } else if let Some((_, rest)) = trimmed.split_once("://") {
+        let without_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
+        let (addr, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
+        let authority = addr.split('/').next().unwrap_or(addr);
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.len() >= 4
+        {
+            if err.contains(userinfo) {
+                err = err.replace(userinfo, "[REDACTED]");
+            }
+            let decoded = super::state::pct(userinfo);
+            if decoded.len() >= 4 && err.contains(&decoded) {
+                err = err.replace(&decoded, "[REDACTED]");
+            }
+        }
+        for (k, v) in query.split('&').filter_map(|kv| kv.split_once('=')) {
+            if matches!(k, "obfs-password" | "pbk" | "sid" | "password" | "auth") && v.len() >= 4 {
+                if err.contains(v) {
+                    err = err.replace(v, "[REDACTED]");
+                }
+                let decoded = super::state::pct(v);
+                if decoded.len() >= 4 && err.contains(&decoded) {
+                    err = err.replace(&decoded, "[REDACTED]");
+                }
+            }
+        }
+    }
+    err
 }
 
 pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) -> Response {
@@ -918,5 +986,23 @@ mod tests {
         assert_eq!(parse_only_probe(b"{\"only\":\" VPN \"}").unwrap().as_deref(), Some("vpn"));
         assert!(parse_only_probe(b"{bad").is_err());
         assert!(parse_only_probe(b"{\"only\":123}").is_err());
+    }
+
+    #[test]
+    fn sanitize_sub_error_redacts_xray_json_and_hysteria2_secrets() {
+        let xray = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.b","port":443,"users":[{"id":"uuid-secret-12345"}]}]},"streamSettings":{"realitySettings":{"privateKey":"priv-secret-key","shortId":"ab12cd34"}}}]}"#;
+        let err1 = sanitize_sub_error(format!("failed config: {xray}"), xray);
+        assert!(!err1.contains("uuid-secret-12345"));
+        assert!(!err1.contains("priv-secret-key"));
+        assert!(err1.contains("[REDACTED]"));
+
+        let err2 = sanitize_sub_error("bad user uuid-secret-12345 and key priv-secret-key".into(), xray);
+        assert!(!err2.contains("uuid-secret-12345"));
+        assert!(!err2.contains("priv-secret-key"));
+
+        let hy2 = "hysteria2://my-secret-pass@hy2.example.org:443?obfs-password=obfs-secret-pw#Node";
+        let err3 = sanitize_sub_error("auth failed for my-secret-pass with obfs-secret-pw".into(), hy2);
+        assert!(!err3.contains("my-secret-pass"));
+        assert!(!err3.contains("obfs-secret-pw"));
     }
 }

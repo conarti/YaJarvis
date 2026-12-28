@@ -140,6 +140,14 @@
         <VpnSwitch id={serviceId} {label} state={snapshot} {action} describe={false} />
       {/each}
     </div>
+    {#if snapshot.vpn_plugins?.length}
+      <h4>Плагины</h4>
+      <div class="vpn-list">
+        {#each snapshot.vpn_plugins as p (p.id)}
+          <VpnSwitch id={p.id} label={p.name} state={snapshot} {action} describe={false} />
+        {/each}
+      </div>
+    {/if}
   {:else}
     <AccountSettings {id} state={snapshot} {action} {keydown} />
   {/if}

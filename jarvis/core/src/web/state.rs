@@ -63,22 +63,138 @@ pub fn use_vpn(s: &Settings, svc: &str) -> bool {
     if let Some(v) = s.vpn.get(svc) {
         return *v;
     }
+    if svc.starts_with("plugin:") {
+        return use_vpn(s, "plugins");
+    }
     if svc == "yandex" {
         return s.proxy_yandex;
     }
     NET_SERVICES.iter().find(|n| n.0 == svc).is_none_or(|n| n.2)
 }
 
-/// Разбор ссылки vless:// / socks5:// / http:// / https:// — только для показа, без учётных данных.
+fn xray_json_view(trimmed: &str) -> Option<Value> {
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let obj = val.as_object()?;
+    let outbounds = obj.get("outbounds")?.as_array()?;
+    let is_proxy = |ob: &Value| {
+        ob.get("protocol")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|p| {
+                !p.is_empty()
+                    && !matches!(
+                        p.to_ascii_lowercase().as_str(),
+                        "freedom" | "blackhole" | "dns" | "loopback"
+                    )
+            })
+    };
+    let primary = outbounds
+        .iter()
+        .find(|ob| ob.get("tag").and_then(Value::as_str) == Some("proxy") && is_proxy(ob))
+        .or_else(|| outbounds.iter().find(|ob| is_proxy(ob)))?;
+    let name = obj
+        .get("remarks")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let proto = primary
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let settings = primary.get("settings");
+    let stream = primary.get("streamSettings");
+    let non_empty_str = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let port_val = |v: Option<&Value>, default_port: Option<u16>| -> Value {
+        if let Some(p) = v.and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok()) {
+            return Value::from(p);
+        }
+        if let Some(s) = v.and_then(Value::as_str)
+            && let Ok(p) = s.trim().parse::<u16>()
+        {
+            return Value::from(p);
+        }
+        default_port.map(Value::from).unwrap_or_else(|| Value::from(""))
+    };
+    let (host, port, network, security, sni) = match proto.as_str() {
+        "vless" => {
+            let vnext0 = settings.and_then(|s| s.get("vnext")).and_then(Value::as_array).and_then(|a| a.first());
+            let host = non_empty_str(vnext0.and_then(|v| v.get("address")))
+                .or_else(|| non_empty_str(settings.and_then(|s| s.get("address"))))
+                .unwrap_or_default();
+            let port = port_val(
+                vnext0.and_then(|v| v.get("port")).or_else(|| settings.and_then(|s| s.get("port"))),
+                None,
+            );
+            let raw_net = non_empty_str(stream.and_then(|s| s.get("network"))).unwrap_or_else(|| "tcp".into());
+            let network = if raw_net.eq_ignore_ascii_case("raw") {
+                "tcp".into()
+            } else {
+                raw_net
+            };
+            let security = non_empty_str(stream.and_then(|s| s.get("security"))).unwrap_or_default();
+            let sni = non_empty_str(stream.and_then(|s| s.get("realitySettings")).and_then(|r| r.get("serverName")))
+                .or_else(|| non_empty_str(stream.and_then(|s| s.get("tlsSettings")).and_then(|t| t.get("serverName"))))
+                .or_else(|| non_empty_str(stream.and_then(|s| s.get("xhttpSettings")).and_then(|x| x.get("host"))))
+                .unwrap_or_default();
+            (host, port, network, security, sni)
+        }
+        "hysteria" | "hysteria2" => {
+            let hy_set = settings.and_then(|s| s.get("hysteriaSettings"));
+            let host = non_empty_str(settings.and_then(|s| s.get("address")))
+                .or_else(|| non_empty_str(hy_set.and_then(|h| h.get("address"))))
+                .unwrap_or_default();
+            let port = port_val(
+                settings
+                    .and_then(|s| s.get("port"))
+                    .or_else(|| hy_set.and_then(|h| h.get("port"))),
+                Some(443),
+            );
+            let sni = non_empty_str(stream.and_then(|s| s.get("tlsSettings")).and_then(|t| t.get("serverName")))
+                .or_else(|| non_empty_str(settings.and_then(|s| s.get("sni"))))
+                .unwrap_or_else(|| host.clone());
+            (host, port, "hysteria2".into(), "tls".into(), sni)
+        }
+        _ => {
+            let host = non_empty_str(settings.and_then(|s| s.get("address"))).unwrap_or_default();
+            let port = port_val(settings.and_then(|s| s.get("port")), None);
+            let security = non_empty_str(stream.and_then(|s| s.get("security"))).unwrap_or_default();
+            (host, port, proto, security, String::new())
+        }
+    };
+    Some(json!({
+        "set": true,
+        "error": Value::Null,
+        "name": name,
+        "host": host.trim_matches(['[', ']']),
+        "port": port,
+        "network": network,
+        "security": security,
+        "sni": sni,
+    }))
+}
+
+/// Разбор ссылки vless:// / hysteria2:// / hy2:// / Xray JSON / socks5:// / http:// / https:// — только для показа, без учётных данных.
 pub(crate) fn vless_view(link: &str) -> Value {
     let trimmed = link.trim();
     let mut v = json!({"set": !trimmed.is_empty(), "error": Value::Null});
+    if trimmed.starts_with('{')
+        && let Some(view) = xray_json_view(trimmed)
+    {
+        return view;
+    }
     if trimmed.lines().any(|s| s.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case("[Interface]")) {
         return json!({"set":true,"name":"WireGuard","network":"udp","security":"WireGuard"});
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else { return v };
     let scheme = scheme.to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "vless" | "socks5" | "socks5h" | "http" | "https") {
+    if !matches!(scheme.as_str(), "vless" | "hysteria2" | "hy2" | "socks5" | "socks5h" | "http" | "https") {
         return v;
     }
     let (rest, name) = rest.split_once('#').unwrap_or((rest, ""));
@@ -108,6 +224,24 @@ pub(crate) fn vless_view(link: &str) -> Value {
     };
     let (port_val, network, security, sni) = match scheme.as_str() {
         "vless" => (parse_port(None), q("type"), q("security"), q("sni")),
+        "hysteria2" | "hy2" => (
+            parse_port(Some(443)),
+            "hysteria2".into(),
+            "tls".into(),
+            {
+                let s = q("sni");
+                if !s.is_empty() {
+                    s
+                } else {
+                    let p = q("peer");
+                    if !p.is_empty() {
+                        p
+                    } else {
+                        host.trim_matches(['[', ']']).into()
+                    }
+                }
+            },
+        ),
         "socks5" | "socks5h" => (
             parse_port(None),
             "socks5".into(),
@@ -244,7 +378,39 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         &catalog_gemini_models,
         &tz,
     );
-    let vpn: Map<String, Value> = NET_SERVICES.iter().map(|n| (n.0.to_string(), use_vpn(&s, n.0).into())).collect();
+    let mut vpn: Map<String, Value> = NET_SERVICES.iter().map(|n| (n.0.to_string(), use_vpn(&s, n.0).into())).collect();
+    const VPN_EXCLUDED_PLUGINS: &[&str] = &[
+        "vpn",
+        "training",
+        "vosk",
+        "homeassistant",
+        "yandexhome",
+        "xiaomi",
+        "smartlife",
+        "youtube",
+        "chatgpt",
+        "openai",
+        "gemini",
+        "grok",
+        "elevenlabs",
+    ];
+    let mut vpn_plugins: Vec<Value> = Vec::new();
+    for p in app.plugins.list() {
+        let Some(pid) = p.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if VPN_EXCLUDED_PLUGINS.contains(&pid) {
+            continue;
+        }
+        let key = format!("plugin:{pid}");
+        vpn.insert(key.clone(), use_vpn(&s, &key).into());
+        vpn_plugins.push(json!({
+            "id": key,
+            "plugin_id": pid,
+            "name": p.get("name").and_then(Value::as_str).unwrap_or(pid),
+            "enabled": p.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        }));
+    }
     let mut night = s.night.clone();
     night.fill();
     let ha = &s.home_assistant;
@@ -288,7 +454,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "profiles": s.profiles, "active": s.active, "last_profile": app.engine.last_profile(), "prompts": s.prompts, "live_voices": s.live_voices,
         "keys": {"openai": mask(&s.openai_key), "gemini": mask(&s.gemini_key), "grok": mask(&s.grok_key),
                  "elevenlabs": mask(&s.elevenlabs_key), "yandex": mask(&s.yandex_token)},
-        "eleven_keys": eleven, "gemini_keys": gemini, "gemini_pool": gemini_pool_summary, "vpn": vpn,
+        "eleven_keys": eleven, "gemini_keys": gemini, "gemini_pool": gemini_pool_summary, "vpn": vpn, "vpn_plugins": vpn_plugins,
         "chatgpt": {"accounts": crate::chatgpt_accounts::summary(&s)["accounts"], "active_id": s.chatgpt_active, "auto_switch":s.chatgpt_auto_switch, "signed_in": crate::settings::has_all(&s.chatgpt, &["refresh", "account"]),
                     "plan": str_of(&s.chatgpt, "plan"), "email": str_of(&s.chatgpt, "email"),
                     "login": chatgpt_login, "chat": super::memory::chat_state(&app), "memory": memory_state(&s,&app.plugins), "limited_until": crate::chatgpt::LIMITED_UNTIL.load(std::sync::atomic::Ordering::Relaxed)},
@@ -413,5 +579,106 @@ mod tests {
         assert_eq!(hs["security"], "tls");
         assert_eq!(hs["sni"], "edge.example");
         assert!(!hs.to_string().contains(":p@"));
+    }
+
+    #[test]
+    fn parses_hysteria2_and_xray_json_for_display_without_secrets() {
+        let hy2 = vless_view("hysteria2://super-secret-pass@hy2.example.org:8443?sni=sni.example.org#Fast%20HY2");
+        assert_eq!(hy2["host"], "hy2.example.org");
+        assert_eq!(hy2["port"], 8443);
+        assert_eq!(hy2["network"], "hysteria2");
+        assert_eq!(hy2["security"], "tls");
+        assert_eq!(hy2["sni"], "sni.example.org");
+        assert_eq!(hy2["name"], "Fast HY2");
+        assert!(!hy2.to_string().contains("super-secret-pass"));
+
+        let hy2_short = vless_view("hy2://my-secret@hy2-default.example.org#DefaultPort");
+        assert_eq!(hy2_short["host"], "hy2-default.example.org");
+        assert_eq!(hy2_short["port"], 443);
+        assert_eq!(hy2_short["network"], "hysteria2");
+        assert_eq!(hy2_short["security"], "tls");
+        assert_eq!(hy2_short["sni"], "hy2-default.example.org");
+        assert!(!hy2_short.to_string().contains("my-secret"));
+
+        let xray_vless = json!({
+            "remarks": "Xray VLESS",
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "vless.example.org",
+                            "port": 443,
+                            "users": [{"id": "secret-uuid-9999"}]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "raw",
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "cdn.example.org",
+                            "privateKey": "super-private-key"
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let xv = vless_view(&xray_vless);
+        assert_eq!(xv["name"], "Xray VLESS");
+        assert_eq!(xv["host"], "vless.example.org");
+        assert_eq!(xv["port"], 443);
+        assert_eq!(xv["network"], "tcp");
+        assert_eq!(xv["security"], "reality");
+        assert_eq!(xv["sni"], "cdn.example.org");
+        let xv_str = xv.to_string();
+        assert!(!xv_str.contains("secret-uuid-9999"));
+        assert!(!xv_str.contains("super-private-key"));
+
+        let xray_hy = json!({
+            "remarks": "Xray HY2",
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "hysteria",
+                "settings": {
+                    "address": "hy-json.example.org",
+                    "port": 2096,
+                    "auth": "hy-secret-token"
+                },
+                "streamSettings": {
+                    "tlsSettings": {"serverName": "tls.example.org"}
+                }
+            }]
+        })
+        .to_string();
+        let xh = vless_view(&xray_hy);
+        assert_eq!(xh["name"], "Xray HY2");
+        assert_eq!(xh["host"], "hy-json.example.org");
+        assert_eq!(xh["port"], 2096);
+        assert_eq!(xh["network"], "hysteria2");
+        assert_eq!(xh["security"], "tls");
+        assert_eq!(xh["sni"], "tls.example.org");
+        assert!(!xh.to_string().contains("hy-secret-token"));
+    }
+
+    #[test]
+    fn use_vpn_supports_per_plugin_override_and_fallback() {
+        let mut s = Settings::default();
+        assert!(!use_vpn(&s, "plugins"));
+        assert!(!use_vpn(&s, "plugin:telegram"));
+        assert!(!use_vpn(&s, "plugin:yandex-music"));
+
+        s.vpn.insert("plugin:telegram".into(), true);
+        assert!(use_vpn(&s, "plugin:telegram"));
+        assert!(!use_vpn(&s, "plugin:yandex-music"));
+        assert!(!use_vpn(&s, "plugins"));
+
+        s.vpn.insert("plugins".into(), true);
+        assert!(use_vpn(&s, "plugin:yandex-music"));
+        s.vpn.insert("plugin:yandex-music".into(), false);
+        assert!(!use_vpn(&s, "plugin:yandex-music"));
+        assert!(use_vpn(&s, "plugin:telegram"));
     }
 }

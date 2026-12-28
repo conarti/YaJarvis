@@ -170,7 +170,10 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 {
                     return Err(invalid("Неизвестный способ управления домом"));
                 }
-                if k == "vpn" && !super::state::NET_SERVICES.iter().any(|n| n.0 == name) {
+                if k == "vpn"
+                    && !super::state::NET_SERVICES.iter().any(|n| n.0 == name)
+                    && !name.strip_prefix("plugin:").is_some_and(crate::plugins::valid_id)
+                {
                     return Err(invalid("Неизвестное сетевое подключение"));
                 }
                 out[k][name] = on.clone();
@@ -842,5 +845,21 @@ mod tests {
         assert!(s.profiles[1].wake_words.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vpn_patch_accepts_valid_plugin_keys_and_rejects_invalid() {
+        let mut s = Settings::default();
+        patch_settings(
+            &mut s,
+            &json!({"vpn": {"plugin:telegram": true, "plugin:yandex-music": false, "plugins": false}}),
+        )
+        .unwrap();
+        assert_eq!(s.vpn.get("plugin:telegram"), Some(&true));
+        assert_eq!(s.vpn.get("plugin:yandex-music"), Some(&false));
+
+        assert!(patch_settings(&mut s, &json!({"vpn": {"plugin:../evil": true}})).is_err());
+        assert!(patch_settings(&mut s, &json!({"vpn": {"plugin:": true}})).is_err());
+        assert!(patch_settings(&mut s, &json!({"vpn": {"unknown_svc": true}})).is_err());
     }
 }

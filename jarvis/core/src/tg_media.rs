@@ -153,7 +153,7 @@ fn lan_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 }
 
 fn net_client(host: &Host, timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let route = (host.hooks.network)();
+    let route = (host.hooks.network)("telegram");
     if let Some(err) = route["error"].as_str().filter(|s| !s.is_empty()) {
         return Err(err.to_owned());
     }
