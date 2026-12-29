@@ -1,0 +1,114 @@
+--- a/plugin.json
++++ b/plugin.json
+@@ -1,10 +1,10 @@
+ {
+   "id": "telegram",
+   "name": "Telegram-бот",
+-  "version": "1.1.0",
+-  "description": "Общение с Джарвисом в Telegram: текстовые команды и голосовые сообщения (ГС) с выполнением действий на колонке и отправкой сообщений с неё.",
++  "version": "1.1.0-neon.1",
++  "description": "Общение с Джарвисом в Telegram: текстовые команды и голосовые сообщения (ГС) с выполнением действий на колонке и отправкой сообщений с неё. Локальный Stable-кандидат, только разрешённые личные чаты.",
+   "author": "YaJarvis",
+-  "homepage": "https://github.com/newfpv/yajarvis-plugin-telegram",
++  "homepage": "https://github.com/conarti/YaJarvis",
+   "kind": "lua",
+   "main": "main.lua",
+   "permissions": [
+@@ -53,6 +53,13 @@
+       "type": "number",
+       "default": 2,
+       "hint": "Интервал опроса Telegram, от 1 до 60 секунд"
++    },
++    {
++      "key": "receive_updates",
++      "label": "Принимать входящие сообщения бота",
++      "type": "bool",
++      "default": true,
++      "hint": "Выключите на второй колонке, если обе используют один и тот же Bot Token: отправка сообщений и картинок останется работать"
+     }
+   ]
+ }
+--- a/main.lua
++++ b/main.lua
+@@ -65,7 +65,18 @@
+   return API_BASE .. "/bot" .. token .. "/" .. method
+ end
+-
++
++-- Local Stable policy. Reject group/channel targets, including old queued jobs.
++local function private_target_allowed(chat_id)
++  local id = trim(chat_id)
++  if not id:match("^[1-9]%d*$") then return false end
++  local allow = parse_allowed()
++  return next(allow) == nil or allow[id] == true
++end
++
+ local function tg_call(token, method, body, timeout_ms)
++  if type(body) == "table" and body.chat_id ~= nil and not private_target_allowed(tostring(body.chat_id)) then
++    return nil, "Доступен только разрешённый личный чат", { local_error = true, error_code = 403 }
++  end
+   if trim(token) == "" then
+     return nil, "Не задан Bot Token"
+   end
+@@ -125,6 +136,9 @@
+ -- Отдельный вызов с метаданными ошибки для очереди исходящих сообщений.
+ -- tg_call выше сохраняет прежний контракт для getUpdates и остальных методов.
+ local function tg_api_meta(token, method, body, timeout_ms)
++  if type(body) == "table" and body.chat_id ~= nil and not private_target_allowed(tostring(body.chat_id)) then
++    return nil, "Доступен только разрешённый личный чат", { local_error = true, error_code = 403 }
++  end
+   if trim(token) == "" then
+     return nil, "Не задан Bot Token", { local_error = true }
+   end
+@@ -1209,8 +1223,11 @@
+   if type(msg) ~= "table" or type(msg.chat) ~= "table" or msg.chat.id == nil then
+     return
+   end
++  -- Ignore non-private messages before updating last_chat_id, queuing replies or asking the LLM.
++  if msg.chat.type ~= "private" or type(msg.from) ~= "table" or msg.from.id == nil then return end
+   local chat_id = tostring(msg.chat.id)
+-  local from_id = (type(msg.from) == "table" and msg.from.id ~= nil) and tostring(msg.from.id) or chat_id
++  local from_id = tostring(msg.from.id)
++  if chat_id ~= from_id or not chat_id:match("^[1-9]%d*$") then return end
+   local text = trim(msg.text)
+   local cmd, arg = parse_command(text)
+   local allow, _ = parse_allowed()
+@@ -1232,7 +1249,7 @@
+     return
+   end
+-
++
+-  if not (allow[from_id] or allow[chat_id]) then
++  if not allow[from_id] then
+     jarvis.log("игнор сообщения от неразрешённого ID " .. from_id)
+     return
+   end
+@@ -1509,6 +1526,10 @@
+     bot_username = nil
+     setup_token = token
+   end
++  if jarvis.settings.receive_updates == false then
++    jarvis.status("Режим отправки (входящие принимает другая колонка)")
++    return
++  end
+   jarvis.status("Подключаюсь к Telegram…")
+   schedule_poll(150, poll_gen)
+   schedule_commands_sync(token, poll_gen, 250)
+@@ -1517,6 +1538,8 @@
+ local function resolve_chat_id(chat_id_arg)
+   local allow, order = parse_allowed()
+   local req_id = trim(chat_id_arg or "")
++  if req_id ~= "" and not private_target_allowed(req_id) then return nil, "Получатель не разрешён" end
++  if req_id == "" and #order > 1 then return nil, "Кому отправить?" end
+   if req_id ~= "" then
+     if next(allow) ~= nil and not allow[req_id] then
+       return nil, "Этот chat_id не входит в список разрешённых Telegram ID."
+@@ -1524,7 +1547,7 @@
+     return req_id, nil
+   end
+   local last_id = trim(jarvis.store.get("last_chat_id"))
+-  if last_id ~= "" and (next(allow) == nil or allow[last_id]) then
++  if last_id ~= "" and private_target_allowed(last_id) and (next(allow) == nil or allow[last_id]) then
+     return last_id, nil
+   end
+   if order[1] then

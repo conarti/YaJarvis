@@ -1355,6 +1355,57 @@ def check(browser, width):
     print(f"Panel {width}px OK", flush=True)
 
 
+def check_stable_confirmation(browser):
+    """A responding old core and probation never confirm a signed family release."""
+    fixture = Fixture()
+    health = dict(ready=True, version="old", instance_id="old-process")
+    update = dict(version="old", latest="new", release_id="11", available=True,
+                  stable=dict(enabled=True, config_valid=True, supervisor_ready=True, can_rollback=True,
+                              state=dict(installed_release_id=10, quarantined=[]),
+                              transaction=dict(release_id=10, previous_release_id=9, phase="committed")))
+    posted = []
+    page = browser.new_page(viewport=dict(width=1280, height=800), service_workers="block")
+    page.set_default_timeout(6000)
+    page.add_init_script("const originalTimeout = setTimeout; window.setTimeout = (f, ms, ...args) => originalTimeout(f, ms === 3000 ? 30 : ms, ...args)")
+    page.route("**/*", fixture.intercept)
+    page.route("**/healthz", lambda route: route.fulfill(json=health))
+    def updates(route):
+        if route.request.method == "POST":
+            posted.append(route.request.url)
+            route.fulfill(json=dict(ok=True))
+        else:
+            route.fulfill(json=update)
+    page.route("**/api/update", updates)
+    page.route("**/api/update/**", updates)
+    page.goto(ORIGIN + "/security#updates")
+    page.locator("#upd-install").click()
+    status = page.locator("#stable-confirmation")
+    expect(status).to_contain_text("не подтверждён")
+    assert posted == [ORIGIN + "/api/update/install?release_id=11"], posted
+    health.update(version="new", instance_id="new-process")
+    update["version"] = "new"
+    update["stable"]["transaction"] = dict(release_id=11, previous_release_id=10, phase="probation")
+    expect(status).to_contain_text("проверка стабильности")
+    page.reload()
+    status = page.locator("#stable-confirmation")
+    expect(status).to_contain_text("ещё не подтверждён")
+    assert len(posted) == 1, "Reload must never resend an installation"
+    update["stable"]["transaction"]["phase"] = "committed"
+    update["stable"]["state"]["installed_release_id"] = 11
+    expect(status).to_contain_text("Установка Stable подтверждена")
+    assert page.evaluate('sessionStorage.getItem("family-stable-confirmation")') is None
+    page.get_by_role("button", name="Вернуть предыдущий комплект").click()
+    expect(status).to_contain_text("не подтверждён")
+    assert len(posted) == 2 and posted[-1].endswith("/api/update/rollback")
+    health.update(version="old", instance_id="rollback-process")
+    update["version"] = "old"
+    update["stable"]["transaction"]["phase"] = "rolled_back"
+    update["stable"]["state"].update(installed_release_id=10, quarantined=[11])
+    expect(status).to_contain_text("Возврат к предыдущему выпуску подтверждён")
+    page.close()
+    print("Stable confirmation and reload resume OK", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", help="Playwright Chromium channel")
@@ -1364,6 +1415,7 @@ if __name__ == "__main__":
         parser.error("Build the panel first with npm run build:panel")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=args.channel)
+        check_stable_confirmation(browser)
         for width in args.widths:
             check(browser, width)
         browser.close()

@@ -1,0 +1,16 @@
+{
+  "base_version": "1.1.0",
+  "version": "1.1.0-neon.1",
+  "base_archive_sha256": "c9e3b57994c2ced36300fa6d689c01e30a4c442561c49072d69db815d3e80387",
+  "base_files": {
+    "plugin.json": "9b2469ba9bfd5a34117969433a7ea3a307596da72a4f7c3a8ef7d0d65111dc7d",
+    "main.lua": "5d0e01b039393cecdcbcd7c864f0257968fc45a4929cec65ae79767996062289"
+  },
+  "patch_sha256": "685dee6e53642457bef8282c11db8e826dbae4a53048ee6667a83bef14cabd07",
+  "output_files": {
+    "plugin.json": "9aab861271c8e139b995f0d63435d09d1f49b9edd0022bdcce91abaeebd55c98",
+    "main.lua": "d62f312067de4668f201d429379dc1198a1343ef84c923261806dc226d540b06"
+  },
+  "zip_sha256": "ce11a583fa7868f1f41511133c7b63e6008aa8b2085ab40b1aafe2945c4cf544",
+  "zip_bytes": 63728
+}

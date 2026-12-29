@@ -1,0 +1,26 @@
+Host neon-midi-tunnel
+    HostName REPLACE_WITH_VPS_HOSTNAME.invalid
+    User neon-midi-tunnel
+    Port 22
+    IdentityFile /data/opt/jarvisd/neon-access/tunnel-key
+    IdentitiesOnly yes
+    IdentityAgent none
+    UserKnownHostsFile /data/opt/jarvisd/neon-access/known_hosts
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    VerifyHostKeyDNS no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    BatchMode yes
+    ExitOnForwardFailure yes
+    ServerAliveInterval 20
+    ServerAliveCountMax 3
+    ConnectTimeout 10
+    ConnectionAttempts 1
+    RequestTTY no
+    ForwardAgent no
+    ForwardX11 no
+    ControlMaster no
+    ControlPath none
+    Tunnel no

@@ -2,5 +2,4 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-"$ROOT/scripts/build-midi.sh" "$@"
-"$ROOT/scripts/deploy-all.sh" "$ROOT/dist/jarvisd-latest-arm64"
+exec "$ROOT/scripts/build-midi.sh" "$@"

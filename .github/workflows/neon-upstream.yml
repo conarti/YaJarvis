@@ -1,0 +1,21 @@
+name: Review official releases
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify the metadata reader offline
+        run: python3 scripts/neon-upstream.py --self-test
+      - name: Print official release metadata for review
+        run: python3 scripts/neon-upstream.py --baseline v0.11.7

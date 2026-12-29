@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 VERSION="${1:-$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')}"
+[[ "$VERSION" =~ ^[0-9][0-9A-Za-z._+-]{0,63}$ ]] || { echo "Укажите версию выпуска"; exit 1; }
 KIT="$ROOT/.buildkit"
 BLOBS="$KIT/station-blobs"
 
@@ -57,15 +58,25 @@ export JARVIS_VERSION="$VERSION"
 export JARVIS_REPO="newfpv/YaJarvis"
 
 if [ "${CHECK_ONLY:-0}" = "1" ]; then
-  (cd jarvis && cargo check --locked --target aarch64-unknown-linux-musl -p jarvis)
+  (cd jarvis && cargo check --locked --target aarch64-unknown-linux-musl -p jarvis -p jarvis-station)
   exit 0
 fi
 
-(cd jarvis && cargo build --locked --release --target aarch64-unknown-linux-musl -p jarvis)
+(cd jarvis && cargo build --locked --release --target aarch64-unknown-linux-musl -p jarvis -p jarvis-station)
 
 mkdir -p "$ROOT/dist"
 OUT="$ROOT/dist/jarvisd-${VERSION}-arm64"
-cp "$ROOT/jarvis/target/aarch64-unknown-linux-musl/release/jarvis" "$OUT"
-ln -sf "jarvisd-${VERSION}-arm64" "$ROOT/dist/jarvisd-latest-arm64"
-file "$OUT"
-shasum -a 256 "$OUT"
+SUPERVISOR="$ROOT/dist/jarvis-supervisor-${VERSION}-arm64"
+for artifact in "$OUT" "$OUT.json" "$SUPERVISOR"; do
+  if [[ -e "$artifact" || -L "$artifact" ]]; then
+    echo "Файл уже существует. Выберите новый номер сборки." >&2
+    exit 1
+  fi
+done
+release="$ROOT/jarvis/target/aarch64-unknown-linux-musl/release"
+cp -n "$release/jarvis" "$OUT"
+cp -n "$release/jarvis-supervisor" "$SUPERVISOR"
+python3 scripts/neon_release.py describe "$OUT" "$VERSION"
+file "$OUT" "$SUPERVISOR"
+shasum -a 256 "$OUT" "$SUPERVISOR" > "$OUT.sha256"
+cat "$OUT.sha256"

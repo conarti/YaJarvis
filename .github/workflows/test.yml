@@ -1,7 +1,7 @@
 name: Tests
 on:
   push:
-    branches: [main, rust]
+    branches: [main, rust, "custom/**", "feature/**", "integrate/**", "release/**"]
   pull_request:
 permissions:
   contents: read
@@ -16,6 +16,26 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check release tools offline
+        run: |
+          python3 scripts/test-neon.py
+          python3 scripts/test-neon-feed.py
+          python3 scripts/test-neon-bootstrap.py
+          python3 scripts/neon-handoff-check.py --self-test
+          python3 -m unittest discover -s deploy/neon/telegram
+          python3 -m unittest discover -s deploy/neon/pki
+          python3 deploy/neon/tests/autostart.py
+          python3 deploy/neon/tests/tunnel.py
+          python3 scripts/neon-upstream.py --self-test
+      - name: Check panel and player with synthetic responses
+        run: |
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          python3 scripts/test-panel.py
+          python3 scripts/test-player.py
       - name: Verify C helpers (vqe_tap, jarvis_vqe, jarvis_bio)
         run: |
           gcc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,--version-script=station/vqe_tap.map -o /tmp/vqe_tap.so station/vqe_tap.c -ldl

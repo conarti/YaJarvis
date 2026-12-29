@@ -1,0 +1,2 @@
+# Replace ONLY the placeholder public key, owned by root outside writable user home.
+restrict,port-forwarding,permitlisten="127.0.0.1:18081" ssh-ed25519 REPLACE_WITH_SPEAKER_PUBLIC_KEY neon-midi-panel-only
