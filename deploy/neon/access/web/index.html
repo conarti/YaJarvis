@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Вход · Миди</title>
+  <link rel="stylesheet" href="/_access/style.css">
+  <script src="/_access/login.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <div class="brand" aria-label="Миди, личная колонка"><span class="brand-mark" aria-hidden="true"></span>МИДИ <span class="brand-divider" aria-hidden="true">/</span><span class="brand-caption">личная колонка</span></div>
+    <section class="card" aria-labelledby="title">
+      <div class="speaker-wrap" aria-hidden="true">
+        <svg class="speaker" viewBox="0 0 160 160" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <ellipse class="speaker-shadow" cx="80" cy="139" rx="41" ry="7"/>
+          <rect class="speaker-body" x="39" y="28" width="82" height="106" rx="30"/>
+          <path class="speaker-seam" d="M40 61h80M40 72h80M40 83h80M40 94h80M42 105h76M48 116h64M51 46v76M62 36v94M74 31v102M86 31v102M98 36v94M109 46v76"/>
+          <ellipse class="speaker-top" cx="80" cy="33" rx="38" ry="15"/>
+          <ellipse class="speaker-ring" cx="80" cy="33" rx="27" ry="8"/>
+          <path class="speaker-control" d="M77 33h6m-3-3v6"/>
+        </svg>
+      </div>
+      <p class="eyebrow" id="eyebrow">ДОСТУП К КОЛОНКЕ</p>
+      <h1 id="title">Вход в Миди</h1>
+      <p class="description" id="description">Подтвердите вход с помощью Face ID, Touch ID или кода устройства.</p>
+      <button class="primary" id="action" type="button" disabled><svg aria-hidden="true" viewBox="0 0 24 24" fill="none"><circle cx="8" cy="9" r="4"/><path d="m11 12 7 7h3v-3h-3v-3h-3"/></svg><span id="action-label">Войти с ключом доступа</span></button>
+      <p class="status" id="status" role="status" aria-live="polite" aria-atomic="true">Подготовка защищённого входа…</p>
+      <div class="guidance"><span class="guidance-mark" aria-hidden="true">✓</span><p id="guidance">После проверки ключа Джарвис может попросить пароль панели Миди.</p></div>
+      <div class="logout" id="logout-section" hidden><button class="secondary" id="logout" type="button">Выйти на этом устройстве</button></div>
+      <noscript><p class="noscript">Для входа с ключом доступа включите JavaScript в настройках браузера.</p></noscript>
+    </section>
+    <footer>midi.belouscloud.ru</footer>
+  </main>
+</body>
+</html>
