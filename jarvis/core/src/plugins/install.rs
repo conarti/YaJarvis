@@ -276,7 +276,20 @@ fn offline_plugin<'a>(raw: &[u8], pins: &'a str) -> Option<&'a str> {
         .find_map(|(id, hash)| (valid_id(id) && hash == actual).then_some(id))
 }
 
+// This exception is reachable only through the deferred, signed Stable installation path.
+fn signed_family_vpn(source:&str, manifest:&Manifest, request:Option<&InstallRequest>, deferred:bool)->bool {
+    deferred && source=="conarti/yajarvis-plugin-vpn" && manifest.id=="vpn" && manifest.kind=="rust" && manifest.provides==["vpn"]
+        && request.is_some_and(|r|r.id=="vpn" && r.repo==source && !r.expected_version.is_empty() && r.expected_version==manifest.version)
+}
+
 impl Host {
+    /// A signed family manifest pins both the ZIP digest (caller) and archive identity.
+    pub async fn install_pinned(self: &Arc<Self>, raw: &[u8], repo: &str, id: &str, version: &str, official: bool, can_apply: impl Fn() -> bool + Send) -> Result<Installation, String> {
+        if raw.len() > ZIP_MAX { return Err("Архив Stable слишком большой".into()); }
+        let request = InstallRequest { id: id.into(), repo: repo.into(), expected_version: version.into(), update: false };
+        self.install_reader_mode(std::io::Cursor::new(raw), repo, official, Some(&request), can_apply, true).await
+    }
+
     /// Поставить (или обновить) плагин из zip. source — owner/repo или file.
     pub async fn install(self: &Arc<Self>, raw: &[u8], source: &str, official: bool) -> Result<Installation, String> {
         if raw.len() > ZIP_MAX {
@@ -368,6 +381,13 @@ impl Host {
         request: Option<&InstallRequest>,
         can_apply: impl Fn() -> bool + Send,
     ) -> Result<Installation, String> {
+        self.install_reader_mode(rd,source,official,request,can_apply,false).await
+    }
+
+    async fn install_reader_mode<R: Read + std::io::Seek + Send>(
+        self: &Arc<Self>, rd:R, source:&str, official:bool, request:Option<&InstallRequest>,
+        can_apply:impl Fn()->bool+Send, defer_start:bool,
+    )->Result<Installation,String>{
         let _g = self.install_lock.lock().await; // две установки сразу делили бы одну временную папку
         if !can_apply() {
             return Err(INSTALL_DEFERRED.into());
@@ -379,7 +399,7 @@ impl Host {
             return Err(format!("плагин больше {} МБ в распакованном виде", UNPACK_MAX >> 20));
         }
         if let Some(request) = request {
-            if (official || request.update) && m.id != request.id {
+            if (official || request.update || !request.expected_version.is_empty()) && m.id != request.id {
                 return Err("В архиве другой плагин".into());
             }
             if !request.expected_version.is_empty() && m.version != request.expected_version {
@@ -397,7 +417,8 @@ impl Host {
             && m.provides == [m.id.clone()]
             && ((m.kind == "rust" && (super::modules::official_rust(&m.id) || super::modules::official_lua_service(&m.id)))
                 || (m.kind == "lua" && super::modules::official_lua_service(&m.id)));
-        if m.kind != "module" && super::modules::built_in(&m.id) && !official_pkg {
+        let family_signed=self.data_dir.join(jarvis_station::family::CONFIG).exists() && signed_family_vpn(source,&m,request,defer_start);
+        if m.kind != "module" && super::modules::built_in(&m.id) && !official_pkg && !family_signed {
             return Err("Этот идентификатор зарезервирован для официального плагина".into());
         }
         let later = m.needs_newer_core();
@@ -419,7 +440,7 @@ impl Host {
             return Err("Исходный плагин для обновления не найден".into());
         }
         if let Some((prior, _)) = &previous {
-            if (updating || official) && super::newer(&prior.version, &m.version) {
+            if !defer_start && (updating || official) && super::newer(&prior.version, &m.version) {
                 if updating && !official && request.is_some_and(|r| r.expected_version.is_empty()) {
                     return Ok(Installation { manifest: prior.clone(), changed: false, reboot_from: None });
                 }
@@ -479,6 +500,7 @@ impl Host {
             let st = g.state.entry(m.id.clone()).or_insert_with(PluginState::default);
             st.source = source.into();
             st.official = official;
+            st.family_signed = family_signed;
             st.installed_at = super::now_rfc3339();
             if !had {
                 st.enabled = true;
@@ -489,10 +511,10 @@ impl Host {
             self.sync_wake_training(&g);
             en
         };
-        if enabled && reboot_from.is_none() {
+        if enabled && reboot_from.is_none() && !defer_start {
             self.start(&m.id).await;
         }
-        if m.kind == "rust" && enabled && reboot_from.is_none() {
+        if m.kind == "rust" && enabled && reboot_from.is_none() && !defer_start {
             let error = self.inner.lock().unwrap().plugins.get(&m.id)
                 .filter(|p| !p.rt.as_ref().is_some_and(super::Runtime::running))
                 .map(|p| p.err.clone());
@@ -663,10 +685,15 @@ pub(super) mod tests {
     use std::io::Write;
 
     pub fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
+        let bytes: Vec<_> = files.iter().map(|(n,b)| (*n, b.as_bytes())).collect();
+        zip_bytes(&bytes)
+    }
+
+    fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (n, b) in files {
             w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
-            w.write_all(b.as_bytes()).unwrap();
+            w.write_all(b).unwrap();
         }
         w.finish().unwrap().into_inner()
     }
@@ -693,4 +720,36 @@ pub(super) mod tests {
         assert_eq!(offline_plugin(b"tampered", &pins), None);
         assert_eq!(offline_plugin(payload, &format!("../bad={sum}")), None);
     }
+    #[test]
+    fn fork_vpn_exception_requires_a_deferred_exact_pin(){
+        let manifest:Manifest=serde_json::from_value(serde_json::json!({"id":"vpn","name":"VPN","category":"system","kind":"rust","version":"0.5.0","api":1,"main":"plugin","provides":["vpn"],"arch":super::super::arch()})).unwrap();
+        let request=InstallRequest{id:"vpn".into(),repo:"conarti/yajarvis-plugin-vpn".into(),expected_version:"0.5.0".into(),update:false};
+        assert!(signed_family_vpn(&request.repo,&manifest,Some(&request),true));
+        assert!(!signed_family_vpn(&request.repo,&manifest,Some(&request),false));assert!(!signed_family_vpn(&request.repo,&manifest,None,true));
+        let mut wrong=request;wrong.id="youtube".into();assert!(!signed_family_vpn(&wrong.repo,&manifest,Some(&wrong),true));
+        wrong.id="vpn".into();wrong.expected_version="0.4.1".into();assert!(!signed_family_vpn(&wrong.repo,&manifest,Some(&wrong),true));
+        wrong.expected_version="0.5.0".into();wrong.repo="other/yajarvis-plugin-vpn".into();assert!(!signed_family_vpn(&wrong.repo,&manifest,Some(&wrong),true));
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn signed_fork_keeps_provenance_and_normal_upload_cannot_claim_trust(){
+        let dir=std::env::temp_dir().join(format!("signed-vpn-{}",crate::settings::rand_hex(6)));std::fs::create_dir(&dir).unwrap();
+        let manifest=serde_json::json!({"id":"vpn","name":"VPN","category":"system","kind":"rust","version":"0.5.0","api":1,"main":"plugin","provides":["vpn"],"arch":super::super::arch()}).to_string();
+        // Use the header of this test executable for the host architecture. No executable payload.
+        let mut header = [0u8; 20];
+        let mut executable = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        std::io::Read::read_exact(&mut executable, &mut header).unwrap();
+        let raw = zip_bytes(&[("plugin.json", manifest.as_bytes()), ("plugin", &header)]);
+        let host=Host::new(dir.clone(),super::super::Hooks::default());
+        assert!(host.install(&raw,"conarti/yajarvis-plugin-vpn",false).await.is_err());
+        assert!(host.install_pinned(&raw,"conarti/yajarvis-plugin-vpn","vpn","0.5.0",false,||true).await.is_err());
+        std::fs::write(dir.join(jarvis_station::family::CONFIG),b"{}").unwrap();
+        assert!(host.install(&raw,"conarti/yajarvis-plugin-vpn",false).await.is_err());
+        host.install_pinned(&raw,"conarti/yajarvis-plugin-vpn","vpn","0.5.0",false,||true).await.unwrap();
+        let saved=host.inner.lock().unwrap().state.get("vpn").unwrap().clone();assert_eq!(saved.source,"conarti/yajarvis-plugin-vpn");assert!(!saved.official);assert!(saved.family_signed);
+        assert!(host.official("vpn"));assert!(host.running_ids().is_empty());
+        std::fs::remove_file(dir.join(jarvis_station::family::CONFIG)).unwrap();assert!(!host.official("vpn"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

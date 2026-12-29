@@ -53,6 +53,11 @@ pub fn command_text(text: &str) -> String {
         .into()
 }
 
+/// Family firmware does not start computer-control integrations.
+pub fn family_blocked(id:&str,data:&std::path::Path)->bool {
+    data.join(jarvis_station::family::CONFIG).exists() && matches!(id,"pc-control"|"wake-pc"|"pc-screen"|"web-browser")
+}
+
 pub fn valid_id(id: &str) -> bool {
     let b = id.as_bytes();
     (2..=32).contains(&b.len())
@@ -674,6 +679,9 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
+    /// A signed family release may trust the explicitly supported VPN fork without calling it upstream.
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    pub family_signed:bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_access: Option<wake_access::Grant>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -690,7 +698,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
+        PluginState { family_signed:false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
     }
 }
 
@@ -1045,6 +1053,8 @@ pub struct Host {
     pub inner: Mutex<Inner>,
     install_lock: tokio::sync::Mutex<()>,
     pub catalog: catalog::Cache,
+    /// Once the signed bundle fails startup checks, only a new verified process can lift this.
+    startup_blocked: AtomicBool,
     wake_training_cached: AtomicBool,
     pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
@@ -1101,6 +1111,7 @@ impl Host {
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
             catalog: catalog::Cache::default(),
+            startup_blocked: AtomicBool::new(false),
             wake_training_cached: AtomicBool::new(false),
             wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
@@ -1176,8 +1187,11 @@ impl Host {
     }
 
     pub fn official(&self, id: &str) -> bool {
-        modules::is_embedded(id) || self.inner.lock().unwrap().state.get(id).is_some_and(|s| s.official)
+        modules::is_embedded(id) || self.inner.lock().unwrap().state.get(id).is_some_and(|s| s.official || (id=="vpn" && s.family_signed && s.source=="conarti/yajarvis-plugin-vpn" && self.data_dir.join(jarvis_station::family::CONFIG).exists()))
     }
+
+    /// Register the on-disk family bundle without starting old code during an upgrade.
+    pub async fn scan_family(self: &Arc<Self>) { let _=self.scan_clean().await; }
 
     /// Прочитать установленные плагины и запустить включённые.
     pub async fn load(self: &Arc<Self>) {
@@ -1410,7 +1424,14 @@ impl Host {
         to_start
     }
 
+    pub fn block_unverified_plugins(&self) {
+        self.startup_blocked.store(true, Ordering::Release);
+    }
+
     pub async fn start(self: &Arc<Self>, id: &str) {
+        if self.startup_blocked.load(Ordering::Acquire) || family_blocked(id, &self.data_dir) {
+            return;
+        }
         let (m, dir, settings) = {
             let mut g = self.inner.lock().unwrap();
             let Some(p) = g.plugins.get(id) else { return };
@@ -1808,7 +1829,7 @@ impl Host {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str()) && !family_blocked(id,&self.data_dir)).then(|| p.rt.clone()).flatten())
                 .collect()
         };
         let mut seen = std::collections::HashSet::new();
@@ -1818,7 +1839,7 @@ impl Host {
                 tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
-                    out.push(t);
+                    out.push(crate::tg_media::safe_definition(t));
                 }
             }
         }
@@ -1826,12 +1847,17 @@ impl Host {
     }
 
     pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
-        for rt in self.running() {
-            if let Some(r) = rt.call_tool(name, args).await {
-                return Some(r);
+        let running:Vec<_>={let g=self.inner.lock().unwrap();g.plugins.iter().filter(|(id,_)|!family_blocked(id,&self.data_dir)).filter_map(|(id,p)|p.rt.clone().map(|rt|(id.clone(),rt))).collect()};
+        for (id,rt) in running {
+            if id=="telegram" && crate::tg_media::messaging_tool(name) && rt.tools().iter().any(|t|t["name"]==name){
+                let mut a:Value=serde_json::from_str(args).unwrap_or(Value::Null);
+                let chat=match crate::tg_media::target_for_call(self,&a){Ok(c)=>c,Err(e)=>return Some(e)};
+                let token=crate::tg_media::issue_ticket(self,chat.clone());
+                if let Some(obj)=a.as_object_mut(){obj.insert("chat_id".into(),chat.into());obj.insert("__jarvis_recipient".into(),token.into());}
+                return rt.call_tool(name,&a.to_string()).await.map(|s|crate::tg_media::sanitize_result(self,s));
             }
-        }
-        None
+            if let Some(r) = rt.call_tool(name, args).await {return Some(r);}
+        }None
     }
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.
@@ -1866,7 +1892,7 @@ impl Host {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone().map(|rt| (id.clone(), rt))).flatten())
+                .filter_map(|(id, p)| (skip_id != Some(id.as_str()) && !family_blocked(id,&self.data_dir)).then(|| p.rt.clone().map(|rt| (id.clone(), rt))).flatten())
                 .collect()
         };
         let mut passthrough = false;
@@ -1949,6 +1975,9 @@ impl Host {
     }
 
     pub async fn set_enabled(self: &Arc<Self>, id: &str, on: bool) -> Result<(), String> {
+        if on && (self.startup_blocked.load(Ordering::Acquire) || family_blocked(id, &self.data_dir)) {
+            return Err("Запуск плагина заблокирован семейной прошивкой".into());
+        }
         let _operation = self.install_lock.lock().await;
         let was = {
             let mut g = self.inner.lock().unwrap();
@@ -2389,6 +2418,27 @@ mod tests {
         }
 
         host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn family_startup_failure_survives_plugin_recovery_and_reenable() {
+        let dir = std::env::temp_dir().join(format!("family-block-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/demo");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({
+            "id": "demo", "name": "Demo", "version": "1.0", "kind": "lua",
+            "category": "other", "main": "main.lua"
+        }).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), "return {}").unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.scan_family().await;
+        assert!(host.fallen().iter().any(|id| id == "demo"));
+        host.block_unverified_plugins();
+        host.start("demo").await;
+        assert!(host.night_care().await.0.is_empty());
+        assert!(host.set_enabled("demo", true).await.is_err());
+        assert!(host.running_ids().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

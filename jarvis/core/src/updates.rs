@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+pub mod stable;
+
 const MAX_NOTES_CHARS: usize = 32_000;
 
 /// Обрезает текст релиза по границе строки, не разрывая Markdown-разметку посередине.
@@ -115,6 +117,7 @@ pub struct Updater {
     host: Arc<Host>,
     status: Mutex<Status>,
     operation: tokio::sync::Mutex<()>,
+    family_mutating: std::sync::atomic::AtomicBool,
 }
 
 impl Updater {
@@ -132,6 +135,7 @@ impl Updater {
             host,
             status: Mutex::default(),
             operation: tokio::sync::Mutex::new(()),
+            family_mutating: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -168,6 +172,7 @@ impl Updater {
     }
 
     pub fn available(&self) -> bool {
+        if self.family_enabled() { return self.family_candidate().is_ok_and(|m| jarvis_station::family::read_state(&self.data).is_ok_and(|s|m.release_id>s.installed_release_id)); }
         self.status
             .lock()
             .unwrap()
@@ -191,6 +196,12 @@ impl Updater {
     }
 
     pub fn snapshot(&self) -> Value {
+        if self.family_enabled() {
+            let candidate=self.family_candidate().ok();let status=self.status.lock().unwrap();
+            return json!({"version":crate::version(),"repo":"","check":true,"auto":true,"auto_official":false,"auto_community":false,"asset":"","stats":false,
+                "stable":self.family_status(),"release_id":candidate.as_ref().map(|m| m.release_id.to_string()),"latest":candidate.as_ref().map(|m|&m.version),"notes":candidate.as_ref().map(|m|&m.notes),
+                "available":candidate.as_ref().is_some_and(|m|jarvis_station::family::read_state(&self.data).is_ok_and(|s|m.release_id>s.installed_release_id)),"checked":status.checked.map(|_|"недавно"),"busy":status.busy,"error":status.error});
+        }
         let s = self.status.lock().unwrap();
         let settings = self.store.get();
         let previous = std::fs::read_to_string(self.data.join(FAILURE)).unwrap_or_default();
@@ -372,6 +383,11 @@ impl Updater {
     }
 
     pub async fn check(&self) -> Result<(), String> {
+        if self.family_enabled() {
+            let result=self.check_family().await;
+            if let Err(e)=&result {self.status.lock().unwrap().error=e.clone();}
+            return result;
+        }
         let result = self.candidate(self.required()).await;
         let mut s = self.status.lock().unwrap();
         s.checked = Some(Instant::now());
@@ -391,6 +407,7 @@ impl Updater {
     }
 
     pub async fn install_build(&self, module: Option<&str>) -> Result<(), String> {
+        if self.family_enabled() {return Err("Семейная колонка принимает только Stable".into());}
         let _guard = self
             .operation
             .try_lock()
@@ -488,6 +505,7 @@ impl Updater {
         data: axum::body::Bytes,
         module: Option<&str>,
     ) -> Result<(), String> {
+        if self.family_enabled() {return Err("Загрузка файлов отключена для семейной колонки".into());}
         let _guard = self
             .operation
             .try_lock()
@@ -560,6 +578,7 @@ impl Updater {
         }
         if std::env::var_os("JARVIS_READY_PATH").is_some() {
             let pending = Pending {
+                family_release_id: None,
                 version: image.version,
                 sha256: digest,
                 module: module.map(str::to_owned),

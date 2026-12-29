@@ -1,4 +1,6 @@
-use jarvis_station::{CORE, FAILURE, NEXT, PENDING, PREVIOUS, Pending, atomic, sha256, sync_dir};
+use jarvis_station::{
+    CORE, FAILURE, NEXT, PENDING, PREVIOUS, Pending, atomic, family, sha256, sync_dir,
+};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -31,7 +33,20 @@ fn main() -> io::Result<()> {
         libc::signal(libc::SIGTERM, signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, signal as *const () as libc::sighandler_t);
     }
-    supervise(&data, &runtime)
+    jarvis_station::atomic(
+        &runtime.join(family::CAPABILITY),
+        std::process::id().to_string().as_bytes(),
+    )?;
+    loop {
+        match supervise(&data, &runtime) {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("jarvis-supervisor: {error}"),
+        }
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        sleep_interruptible(Duration::from_secs(10));
+    }
 }
 
 const DEFAULT_MAX_RSS_KB: u64 = 98_304;
@@ -91,6 +106,15 @@ fn sleep_interruptible(d: Duration) {
     }
 }
 
+struct Core(Child);
+impl Drop for Core {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            terminate(&mut self.0);
+        }
+    }
+}
+
 fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let binary = data.join(CORE);
     let marker = data.join(PENDING);
@@ -100,12 +124,36 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let port_file = runtime.join("port");
     let rss_limit = max_rss_kb();
     let mut backoff = Backoff::default();
+    let mut family_started = Instant::now();
     while !STOP.load(Ordering::Relaxed) && !data.join("disabled").exists() {
+        if let Some(tx) = family::transaction(data)? {
+            if data.join(family::ROLLBACK).exists()
+                || tx.phase == "applying"
+                || tx.phase == "restoring"
+                || (tx.phase == "staged" && !marker.exists())
+            {
+                family::restore(data, "Family release rolled back")?;
+            }
+        }
         let update = if marker.exists() {
             match prepare(data) {
-                Ok(update) => Some(update),
+                Ok(update) => {
+                    if update.family_release_id.is_some() {
+                        if let Some(mut tx) = family::transaction(data)? {
+                            tx.phase = "applying".into();
+                            family::save_transaction(data, &tx)?;
+                        }
+                    }
+                    Some(update)
+                }
                 Err(error) => {
-                    if !binary.exists() || !next.exists() {
+                    if family::transaction(data)?
+                        .is_some_and(|t| t.phase == "staged" || t.phase == "applying")
+                    {
+                        family::restore(data, "Family release preparation failed")?;
+                    } else if !data.join(family::CONFIG).exists()
+                        && (!binary.exists() || !next.exists())
+                    {
                         restore(data)?;
                     }
                     record_failure(data, &error.to_string());
@@ -118,6 +166,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             None
         };
         remove(&ready)?;
+        remove(&runtime.join(family::READY))?;
         remove(&port_file)?;
         let log = runtime.join("jarvisd.log");
         if fs::metadata(&log).is_ok_and(|m| m.len() > 1 << 20) {
@@ -131,13 +180,14 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             .arg("-mic")
             .arg(runtime.join("mic.sock"))
             .env("JARVIS_READY_PATH", &ready)
+            .env("JARVIS_FAMILY_SUPERVISOR", "1")
             .env_remove("JARVIS_INSTALL_MODULE")
             .stdout(Stdio::from(output.try_clone()?))
             .stderr(Stdio::from(output));
         if let Some(module) = update.as_ref().and_then(|p| p.module.as_deref()) {
             command.env("JARVIS_INSTALL_MODULE", module);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;
             let parent_pid = std::process::id() as libc::pid_t;
@@ -152,18 +202,28 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             });
         }
         let child_started = Instant::now();
+        let mut stopped_by_us = false;
         match command.spawn() {
-            Ok(mut child) => {
+            Ok(child) => {
+                let mut core = Core(child);
+                let child = &mut core.0;
                 if let Err(error) = fs::write(runtime.join("jarvisd.pid"), child.id().to_string()) {
-                    terminate(&mut child);
+                    terminate(child);
                     return Err(error);
                 }
                 if let Some(pending) = update {
-                    if wait_ready(&mut child, &ready, &pending.version)? {
+                    if wait_ready(child, &ready, &pending.version, pending.family_release_id)? {
                         remove(&marker)?;
                         sync_dir(data)?;
+                        if pending.family_release_id.is_some() {
+                            let mut tx = family::transaction(data)?
+                                .ok_or_else(|| io::Error::other("Family transaction missing"))?;
+                            tx.phase = "probation".into();
+                            family::save_transaction(data, &tx)?;
+                            family_started = Instant::now();
+                        }
                     } else {
-                        terminate(&mut child);
+                        terminate(child);
                         rollback(data, "Новая сборка не прошла проверку запуска")?;
                         remove(&runtime.join("jarvisd.pid"))?;
                         remove(&port_file)?;
@@ -174,7 +234,8 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                 let mut high_rss_hits = 0u32;
                 while child.try_wait()?.is_none() {
                     if STOP.load(Ordering::Relaxed) || data.join("disabled").exists() {
-                        terminate(&mut child);
+                        stopped_by_us = true;
+                        terminate(child);
                         break;
                     }
                     if let Some(limit) = rss_limit
@@ -193,18 +254,35 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                             }
                             false
                         }) {
-                            terminate(&mut child);
+                            stopped_by_us=true;
+                            terminate(child);
                             break;
                         }
                     }
+                    if family_started.elapsed() >= Duration::from_secs(family::PROBATION_SECS)
+                        && family::transaction(data)?.is_some_and(|t| t.phase == "probation")
+                    {
+                        family::commit(data)?;
+                    }
                     thread::sleep(Duration::from_millis(200));
+                }
+                if !stopped_by_us && !child.wait()?.success() {
+                    if let Some(mut tx) = family::transaction(data)? {
+                        if tx.phase == "probation" {
+                            tx.crashes += 1;
+                            family::save_transaction(data, &tx)?;
+                            if tx.crashes >= 3 {
+                                family::restore(data, "Family release crashed repeatedly")?;
+                            }
+                        }
+                    }
                 }
             }
             Err(error) if update.is_some() => {
                 rollback(data, &format!("Новая сборка не запустилась: {error}"))?;
             }
             Err(error) => {
-                if !binary.exists() && previous.exists() {
+                if !binary.exists() && previous.exists() && !data.join(family::CONFIG).exists() {
                     restore(data)?;
                 }
                 eprintln!("jarvis: {error}");
@@ -230,12 +308,28 @@ fn remove(path: &Path) -> io::Result<()> {
 fn prepare(dir: &Path) -> io::Result<Pending> {
     let update: Pending =
         serde_json::from_slice(&fs::read(dir.join(PENDING))?).map_err(io::Error::other)?;
+    if dir.join(family::CONFIG).exists() && update.family_release_id.is_none() {
+        return Err(io::Error::other(
+            "Family station requires a Stable transaction",
+        ));
+    }
     let current = dir.join(CORE);
     let previous = dir.join(PREVIOUS);
     let next = dir.join(NEXT);
     let candidate = if next.exists() { &next } else { &current };
     if sha256(candidate)? != update.sha256 {
         return Err(io::Error::other("SHA-256 обновления не совпал"));
+    }
+    if let Some(id) = update.family_release_id {
+        let tx = family::transaction(dir)?
+            .ok_or_else(|| io::Error::other("Family transaction missing"))?;
+        if tx.release_id != id || !matches!(tx.phase.as_str(), "staged" | "applying") {
+            return Err(io::Error::other("Family transaction does not match"));
+        }
+        family::check_snapshot(dir, id)?;
+        if previous.exists() {
+            remove(&previous)?;
+        }
     }
     if candidate == &next {
         if current.exists() {
@@ -265,20 +359,37 @@ fn record_failure(dir: &Path, text: &str) {
 }
 
 fn rollback(dir: &Path, text: &str) -> io::Result<()> {
-    restore(dir)?;
+    if family::transaction(dir)?
+        .is_some_and(|t| matches!(t.phase.as_str(), "staged" | "applying" | "probation"))
+    {
+        family::restore(dir, "Family release startup failed")?;
+    } else {
+        restore(dir)?;
+    }
     record_failure(dir, text);
     remove(&dir.join(PENDING))?;
     sync_dir(dir)
 }
 
-fn wait_ready(child: &mut Child, ready: &Path, version: &str) -> io::Result<bool> {
-    let deadline = Instant::now() + Duration::from_secs(25);
+fn wait_ready(
+    child: &mut Child,
+    ready: &Path,
+    version: &str,
+    family_id: Option<u64>,
+) -> io::Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(if family_id.is_some() { 120 } else { 25 });
     let expected = format!("{} {version}", child.id());
     while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
         if child.try_wait()?.is_some() {
             return Ok(false);
         }
-        if fs::read_to_string(ready).is_ok_and(|s| s == expected) {
+        if fs::read_to_string(ready).is_ok_and(|s| s == expected)
+            && family_id.is_none_or(|id| {
+                ready.parent().is_some_and(|p| {
+                    fs::read_to_string(p.join(family::READY)).is_ok_and(|s| s == id.to_string())
+                })
+            })
+        {
             thread::sleep(Duration::from_secs(1));
             return Ok(child.try_wait()?.is_none());
         }
@@ -320,9 +431,18 @@ mod tests {
         assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(2));
         assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(4));
         assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(8));
-        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(15));
-        assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(15));
-        assert_eq!(b.next_delay(Duration::from_secs(30)), Duration::from_secs(1));
+        assert_eq!(
+            b.next_delay(Duration::from_secs(2)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            b.next_delay(Duration::from_secs(2)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            b.next_delay(Duration::from_secs(30)),
+            Duration::from_secs(1)
+        );
         assert_eq!(b.next_delay(Duration::from_secs(1)), Duration::from_secs(1));
     }
 
@@ -337,5 +457,209 @@ mod tests {
         assert!(remove(&port).is_ok());
         assert!(!port.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    fn family_fixture() -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let data = env::temp_dir().join(format!(
+            "family-sup-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let runtime = data.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(
+            data.join(CORE),
+            b"#!/bin/sh\ntouch \"$2/disabled\"\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(data.join(CORE), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(data.join("settings.json"), b"previous-settings").unwrap();
+        family::snapshot(&data, 7).unwrap();
+        family::save_transaction(
+            &data,
+            &family::Transaction {
+                release_id: 7,
+                previous_release_id: 6,
+                phase: "staged".into(),
+                crashes: 0,
+            },
+        )
+        .unwrap();
+        (data, runtime)
+    }
+    #[cfg(unix)]
+    fn stage_script(data: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(data.join(NEXT), script).unwrap();
+        fs::set_permissions(data.join(NEXT), fs::Permissions::from_mode(0o700)).unwrap();
+        family::write_json(
+            &data.join(PENDING),
+            &Pending {
+                version: "test".into(),
+                sha256: sha256(&data.join(NEXT)).unwrap(),
+                module: None,
+                family_release_id: Some(7),
+            },
+        )
+        .unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn family_failed_start_restores_bundle_and_quarantines() {
+        let (data, runtime) = family_fixture();
+        stage_script(&data, "#!/bin/sh\nexit 1\n");
+        fs::write(data.join("settings.json"), b"partial-new-settings").unwrap();
+        supervise(&data, &runtime).unwrap();
+        assert_eq!(
+            fs::read(data.join("settings.json")).unwrap(),
+            b"previous-settings"
+        );
+        let state = family::read_state(&data).unwrap();
+        assert_eq!(state.installed_release_id, 6);
+        assert!(state.quarantined.contains(&7));
+        assert_eq!(
+            family::transaction(&data).unwrap().unwrap().phase,
+            "rolled_back"
+        );
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn family_three_crashes_after_ready_restore_previous_bundle() {
+        let (data, runtime) = family_fixture();
+        let script = format!(
+            "#!/bin/sh\necho \"$$ test\" > '{}/rust.ready'\necho 7 > '{}/{}'\nsleep 2\nexit 1\n",
+            runtime.display(),
+            runtime.display(),
+            family::READY
+        )
+        .replace("echo 7 >", "printf 7 >")
+        .replace("echo \"$$ test\"", "printf \"$$ test\"");
+        stage_script(&data, &script);
+        supervise(&data, &runtime).unwrap();
+        assert!(family::read_state(&data).unwrap().quarantined.contains(&7));
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn family_manual_rollback_and_interrupted_staging_are_recoverable() {
+        for phase in ["committed", "staged"] {
+            let (data, runtime) = family_fixture();
+            let mut tx = family::transaction(&data).unwrap().unwrap();
+            tx.phase = phase.into();
+            family::save_transaction(&data, &tx).unwrap();
+            if phase == "committed" {
+                fs::write(data.join(family::ROLLBACK), b"requested").unwrap();
+            }
+            fs::write(data.join("settings.json"), b"new").unwrap();
+            supervise(&data, &runtime).unwrap();
+            assert_eq!(
+                fs::read(data.join("settings.json")).unwrap(),
+                b"previous-settings"
+            );
+            assert!(family::read_state(&data).unwrap().quarantined.contains(&7));
+            fs::remove_dir_all(data).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn interrupted_rollback_restores_all_files_before_starting_previous_core() {
+        use std::os::unix::fs::PermissionsExt;
+        let (data, runtime) = family_fixture();
+        fs::write(data.join(CORE), b"#!/bin/sh\ncat \"$2/settings.json\" > \"$2/launch-observed\"\nprintf '\\n' >> \"$2/launch-observed\"\ncat \"$2/plugins/old\" >> \"$2/launch-observed\"\ntouch \"$2/disabled\"\nexit 0\n").unwrap();
+        fs::set_permissions(data.join(CORE), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(data.join("plugins")).unwrap();
+        fs::write(data.join("plugins/old"), b"previous-plugin").unwrap();
+        family::snapshot(&data, 7).unwrap();
+        let mut tx = family::transaction(&data).unwrap().unwrap();
+        tx.phase = "restoring".into();
+        tx.crashes = 3;
+        family::save_transaction(&data, &tx).unwrap();
+        // The core was already restored, but settings and plugins were not.
+        fs::write(data.join("settings.json"), b"new-settings").unwrap();
+        fs::remove_dir_all(data.join("plugins")).unwrap();
+        fs::create_dir(data.join("plugins")).unwrap();
+        fs::write(data.join("plugins/new"), b"new-plugin").unwrap();
+        assert!(!data.join(PENDING).exists());
+        assert!(!data.join(family::ROLLBACK).exists());
+
+        supervise(&data, &runtime).unwrap();
+        assert_eq!(fs::read(data.join("launch-observed")).unwrap(), b"previous-settings\nprevious-plugin");
+        assert!(!data.join("plugins/new").exists());
+        assert_eq!(family::transaction(&data).unwrap().unwrap().phase, "rolled_back");
+        assert!(family::read_state(&data).unwrap().quarantined.contains(&7));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn legacy_without_family_metadata_starts_unchanged() {
+        let (data, runtime) = family_fixture();
+        fs::remove_file(data.join(family::TRANSACTION)).unwrap();
+        fs::remove_dir_all(data.join(family::SNAPSHOT)).unwrap();
+        assert!(!data.join(family::CONFIG).exists());
+        supervise(&data, &runtime).unwrap();
+        assert!(data.join("disabled").exists());
+        assert_eq!(fs::read(data.join("settings.json")).unwrap(), b"previous-settings");
+        assert!(!data.join(family::TRANSACTION).exists());
+        assert!(!data.join(family::STATE).exists());
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn bad_digest_preserves_current_and_previous_images() {
+        let (data, _) = family_fixture();
+        stage_script(&data, "#!/bin/sh\nexit 1\n");
+        fs::write(data.join(PREVIOUS), b"keep").unwrap();
+        fs::write(data.join(NEXT), b"corrupted").unwrap();
+        assert!(prepare(&data).is_err());
+        assert_eq!(fs::read(data.join(PREVIOUS)).unwrap(), b"keep");
+        assert!(data.join(CORE).is_file());
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn bad_family_digest_cannot_revive_unrelated_legacy_previous() {
+        let (data, runtime) = family_fixture();
+        let wanted = sha256(&data.join(CORE)).unwrap();
+        stage_script(&data, "#!/bin/sh\nexit 1\n");
+        fs::copy(data.join(CORE), data.join(PREVIOUS)).unwrap();
+        fs::write(
+            data.join(PREVIOUS),
+            b"#!/bin/sh\ntouch \"$2/disabled\"\nexit 0\n# stale",
+        )
+        .unwrap();
+        fs::write(data.join(NEXT), b"corrupted").unwrap();
+        supervise(&data, &runtime).unwrap();
+        assert_eq!(sha256(&data.join(CORE)).unwrap(), wanted);
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn unsigned_legacy_marker_never_swaps_a_family_install() {
+        let (data, _) = family_fixture();
+        let before = sha256(&data.join(CORE)).unwrap();
+        fs::write(data.join(family::CONFIG), b"{}").unwrap();
+        fs::write(data.join(NEXT), b"unsigned").unwrap();
+        family::write_json(
+            &data.join(PENDING),
+            &Pending {
+                version: "legacy".into(),
+                sha256: sha256(&data.join(NEXT)).unwrap(),
+                module: None,
+                family_release_id: None,
+            },
+        )
+        .unwrap();
+        assert!(prepare(&data).is_err());
+        assert_eq!(sha256(&data.join(CORE)).unwrap(), before);
+        fs::remove_dir_all(data).unwrap();
     }
 }

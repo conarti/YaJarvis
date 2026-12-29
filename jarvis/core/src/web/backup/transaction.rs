@@ -1,5 +1,5 @@
 //! Before the first rename, persist a rollback plan on the same filesystem.
-use super::{RESTORE_PLUGINS_FILE, allowed_backup_path, is_secret_path, sync_dir};
+use super::{RESTORE_PLUGINS_FILE, allowed_backup_path_mode, is_secret_path, sync_dir};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::{fs, io, path::Path};
@@ -14,7 +14,7 @@ struct Entry {
 }
 
 fn valid(path: &str) -> bool {
-    path == RESTORE_PLUGINS_FILE || allowed_backup_path(path)
+    path == RESTORE_PLUGINS_FILE || allowed_backup_path_mode(path, true)
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
@@ -155,6 +155,38 @@ pub(super) fn apply(root: &Path, changes: &[(&str, Option<&[u8]>)]) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn migration_audio_is_private_and_destination_symlinks_are_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(crate::settings::rand_hex(12));
+        fs::create_dir_all(&root).unwrap();
+        apply(
+            &root,
+            &[("wake-replies/recording.wav", Some(b"synthetic wav"))],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(root.join("wake-replies/recording.wav"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        fs::create_dir(root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join("voice-samples")).unwrap();
+        assert!(
+            apply(
+                &root,
+                &[("voice-samples/cache.pcm", Some(b"synthetic pcm"))]
+            )
+            .is_err()
+        );
+        assert!(!root.join("outside/cache.pcm").exists());
+        assert!(apply(&root, &[("wake-replies/../outside/file", Some(b"bad"))]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn interrupted_install_restores_replaced_files_and_removes_new_ones() {
         let root = std::env::temp_dir().join(crate::settings::rand_hex(12));

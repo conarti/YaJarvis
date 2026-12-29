@@ -62,10 +62,10 @@
   const btVolumeRange = {
     key: "bt_volume",
     label: "Уровень Bluetooth",
-    min: 10,
+    min: 0,
     max: 100,
     step: 5,
-    hint: "Уровень входящего звука по Bluetooth (100% = 0 дБ без ослабления). Общая громкость синхронизирована с устройством.",
+    hint: "Уровень входящего звука по Bluetooth. Ноль отключает этот источник. Связь с системной громкостью устройства настраивается отдельно.",
     format: (value) => `${value}%`,
     message: "Уровень Bluetooth сохранён",
   };
@@ -73,7 +73,7 @@
   const musicVolumeRange = {
     key: "music_volume",
     label: "Громкость музыки",
-    min: 10,
+    min: 0,
     max: 100,
     step: 5,
     hint: "Для YouTube и плагинов. Громкость Яндекс Музыки задаёт сама колонка.",

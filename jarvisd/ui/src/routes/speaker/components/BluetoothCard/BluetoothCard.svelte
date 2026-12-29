@@ -1,9 +1,21 @@
 <script>
   import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
+  import { household } from "#state/house.js";
   import { S, reload } from "#state/panelState.js";
 
   let bt = $state.raw(null);
+  async function saveSound(key, value) {
+    if (busy) return;
+    busy = true;
+    try {
+      await api("PUT", "/api/settings", { [key]: value });
+      await reload();
+      toast("Настройка звука сохранена");
+    } catch (error) { toast(error.message, true); }
+    finally { busy = false; }
+  }
+
   let ledBusy = $state(false);
   let btRingOn = $derived(S.settings?.led?.bt_music !== false);
   let btFaceOn = $derived(S.settings?.led?.bt_display !== false);
@@ -212,6 +224,30 @@
             oninput={() => { nameTouched = true; }} onchange={rename} onkeydown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}>
           <small>Так колонку увидит телефон.</small>
         </div>
+        {#if mode === "sink"}
+          {#if !$household?.audio || $household.audio.mode === "off"}
+          <div class="f">
+            <label for="bt-mix">Смешивать музыку и Bluetooth</label>
+            <label class="sw">
+              <input id="bt-mix" type="checkbox" role="switch" disabled={busy}
+                checked={S.settings?.bt_mix_enabled === true}
+                onchange={(e) => saveSound("bt_mix_enabled", e.currentTarget.checked)}>
+              <span class="tr"></span>
+            </label>
+            <small>Настройка одиночной колонки. Для созданной стереопары используйте переключатель в разделе дома.</small>
+          </div>
+          {/if}
+          <div class="f">
+            <label for="bt-volume-linked">Связывать громкость Bluetooth с колонкой</label>
+            <label class="sw">
+              <input id="bt-volume-linked" type="checkbox" role="switch" disabled={busy}
+                checked={S.settings?.bt_volume_linked !== false}
+                onchange={(e) => saveSound("bt_volume_linked", e.currentTarget.checked)}>
+              <span class="tr"></span>
+            </label>
+            <small>При отключении громкость Windows или телефона меняет только входящий звук. Общая громкость колонки регулируется отдельно.</small>
+          </div>
+        {/if}
         {#if hasMusicLed}
           <div class="f">
             <label for="bt-led-ring">Подсветка кольца под звук Bluetooth</label>

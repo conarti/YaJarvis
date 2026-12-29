@@ -495,7 +495,8 @@ pub fn install(
                 let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
                 let pid = plugin_id.clone();
                 let started = Instant::now();
-                let res = runtime.block_on(async {
+                let origin=if pid=="telegram" {crate::tg_media::origin_chat(&host_arc)}else{None};
+                let res = runtime.block_on(crate::tg_media::ORIGIN_CHAT.scope(origin,async {
                     let op = tokio::time::timeout(
                         Duration::from_secs(95),
                         (host_arc.hooks.ask)(pid, text, speak),
@@ -509,7 +510,7 @@ pub fn install(
                         out = op => out.unwrap_or_else(|_| Err("Ассистент не ответил вовремя".into())),
                         _ = wait_stop => Err("плагин остановлен".into()),
                     }
-                });
+                }));
                 let elapsed = started.elapsed();
                 *cpu.lock().unwrap() += elapsed;
                 *wall.lock().unwrap() += elapsed;

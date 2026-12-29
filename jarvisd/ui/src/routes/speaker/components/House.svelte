@@ -29,6 +29,16 @@
     }catch(e){toast(e.message,true)}
     finally{busy=""}
   }
+  async function setMix(enabled) {
+    if (busy) return;
+    busy = "mix";
+    try {
+      const audio = await api("POST", "/api/speaker/group", { mode: "mix", mix_enabled: enabled });
+      household.update(h => ({ ...h, audio }));
+      toast("Смешивание для стереопары сохранено");
+    } catch (error) { toast(error.message, true); }
+    finally { busy = ""; }
+  }
   function syncStatus(kind) {
     if(!share[kind])return "";
     if(kind==="facts"&&!share.name)return "Обмен приостановлен. Проверьте режим памяти и профиль.";
@@ -166,6 +176,17 @@
               <small>{audioStatus}</small>
             </div>
           {/if}
+          <div class="f">
+            <label for="house-mix">Смешивать музыку и Bluetooth в паре</label>
+            {#if audio?.mode === "follow"}
+              <small>Проверить и изменить смешивание можно на ведущей колонке.</small>
+            {:else}
+              <SettingSelect id="house-mix" label="Смешивать музыку и Bluetooth в паре"
+                value={audio?.mix_enabled === true} disabled={!!busy}
+                onchange={setMix} />
+              <small>Хранится отдельно от настроек одиночной колонки и синхронизации громкости.</small>
+            {/if}
+          </div>
           <div class="f">
             <label for="house-sync-volume">Синхронизация громкости</label>
             <SettingSelect id="house-sync-volume" label="Синхронизация громкости"

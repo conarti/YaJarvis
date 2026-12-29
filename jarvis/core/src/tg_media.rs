@@ -8,6 +8,126 @@ use std::{
 };
 use tokio::sync::watch;
 
+pub mod recipients;
+use std::{collections::HashMap, path::PathBuf, time::Instant};
+struct RecipientTicket {
+    chat: String,
+    directory: PathBuf,
+    created: Instant,
+}
+static RECIPIENT_TICKETS: LazyLock<Mutex<HashMap<String, RecipientTicket>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+tokio::task_local! {pub(crate) static ORIGIN_CHAT: Option<String>;}
+pub fn recipients(host: &Host) -> recipients::Recipients {
+    recipients::Recipients::parse(
+        host.settings("telegram")
+            .get("allowed_users")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )
+}
+fn last_chat(host: &Host) -> Option<String> {
+    let raw = std::fs::read(host.data_dir.join("plugins-data/telegram.json")).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    v["last_chat_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+pub fn origin_chat(host: &Host) -> Option<String> {
+    let id = last_chat(host)?;
+    let r = recipients(host);
+    (r.ids.is_empty() || r.ids.contains(&id)).then_some(id)
+}
+pub fn issue_ticket(host: &Host, chat: String) -> String {
+    let token = crate::settings::rand_hex(32);
+    let mut tickets = RECIPIENT_TICKETS.lock().unwrap();
+    tickets.retain(|_, t| t.created.elapsed() < Duration::from_secs(60));
+    tickets.insert(
+        token.clone(),
+        RecipientTicket {
+            chat,
+            directory: host.data_dir.clone(),
+            created: Instant::now(),
+        },
+    );
+    token
+}
+pub fn target_for_call(host: &Host, args: &Value) -> Result<String, String> {
+    if let Some(ticket) = args["__jarvis_recipient"].as_str() {
+        let t = RECIPIENT_TICKETS
+            .lock()
+            .unwrap()
+            .remove(ticket)
+            .ok_or("Получатель не подтверждён")?;
+        let allowed = recipients(host);
+        if t.directory != host.data_dir
+            || t.created.elapsed() > Duration::from_secs(60)
+            || (!allowed.ids.is_empty() && !allowed.ids.contains(&t.chat))
+        {
+            return Err("Получатель не подтверждён".into());
+        }
+        return Ok(t.chat);
+    }
+    let allowed = recipients(host);
+    if crate::updates::stable::enabled(&host.data_dir) && allowed.ids.is_empty() {
+        return Err("Настройте разрешённых получателей Telegram".into());
+    }
+    if allowed.ids.len() == 1 {
+        if args["chat_id"]
+            .as_str()
+            .is_some_and(|id| id != allowed.ids[0])
+        {
+            return Err("Получатель не подтверждён".into());
+        }
+        return Ok(allowed.ids[0].clone());
+    }
+    if allowed.ids.is_empty() {
+        return last_chat(host).ok_or_else(|| "Настройте получателя Telegram".into());
+    }
+    Err("Кому отправить?".into())
+}
+pub fn sanitize_result(host: &Host, mut text: String) -> String {
+    if let Some(token) = host
+        .settings("telegram")
+        .get("bot_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        text = text.replace(token, "[скрыто]");
+    }
+    let mut ids = recipients(host).ids;
+    if let Some(last) = last_chat(host) {
+        ids.push(last);
+    }
+    for id in ids {
+        if id.len() > 2 {
+            text = text.replace(&id, "[скрыто]");
+        }
+    }
+    text
+}
+pub fn messaging_tool(name: &str) -> bool {
+    name.ends_with("telegram_send")
+        || name.ends_with("telegram_remind")
+        || matches!(name, "telegram_send_image" | "telegram_send_pc_capture")
+}
+pub fn safe_definition(mut def: Value) -> Value {
+    if def["name"].as_str().is_some_and(messaging_tool) {
+        if let Some(p) = def["parameters"]["properties"].as_object_mut() {
+            p.remove("chat_id");
+            p.insert("recipient".into(),json!({"type":"string","description":"Имя адресата, прямо названное пользователем. Если имя не названо, спроси кому отправить. Числовые ID не принимаются."}));
+        }
+        if let Some(r) = def["parameters"]["required"].as_array_mut() {
+            r.retain(|v| v != "chat_id");
+        }
+        def["description"] = json!(
+            "Отправка или напоминание Telegram только названному получателю. Не используй последний чат. Если адресат неизвестен, спроси кому отправить."
+        );
+    }
+    def
+}
+
 static ACTIVE_UPLOAD: LazyLock<Mutex<Option<watch::Receiver<Option<Result<(), String>>>>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -33,8 +153,9 @@ impl Multipart {
     fn field(mut self, name: &str, value: &str) -> Self {
         self.body.extend_from_slice(b"--");
         self.body.extend_from_slice(self.boundary.as_bytes());
-        self.body
-            .extend_from_slice(format!("\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes());
+        self.body.extend_from_slice(
+            format!("\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
         self.body.extend_from_slice(value.as_bytes());
         self.body.extend_from_slice(b"\r\n");
         self
@@ -58,57 +179,23 @@ impl Multipart {
         self.body.extend_from_slice(b"--");
         self.body.extend_from_slice(self.boundary.as_bytes());
         self.body.extend_from_slice(b"--\r\n");
-        (format!("multipart/form-data; boundary={}", self.boundary), self.body)
+        (
+            format!("multipart/form-data; boundary={}", self.boundary),
+            self.body,
+        )
     }
 }
 
-fn parse_allowed_ids(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_digit() || (ch == '-' && cur.is_empty()) {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            if cur != "-" && !out.contains(&cur) {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-        }
-    }
-    if !cur.is_empty() && cur != "-" && !out.contains(&cur) {
-        out.push(cur);
-    }
-    out
-}
-
-fn tg_credentials(host: &Host) -> Result<(String, String), String> {
+fn tg_credentials(host: &Host, args: &Value) -> Result<(String, String), String> {
     let cfg = host.settings("telegram");
     let token = cfg
         .get("bot_token")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("Не настроен Bot Token в плагине Telegram.")?
+        .ok_or("Не настроен Telegram")?
         .to_owned();
-    let allowed = parse_allowed_ids(
-        cfg.get("allowed_users")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    );
-    let store_path = host.data_dir.join("plugins-data/telegram.json");
-    let last_id = std::fs::read_to_string(&store_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("last_chat_id").and_then(Value::as_str).map(|s| s.trim().to_owned()))
-        .unwrap_or_default();
-    if !last_id.is_empty() && (allowed.is_empty() || allowed.contains(&last_id)) {
-        return Ok((token, last_id));
-    }
-    if let Some(first) = allowed.into_iter().next() {
-        return Ok((token, first));
-    }
-    Err("Не найден получатель Telegram: напишите боту /start или укажите разрешённый ID.".into())
+    Ok((token, target_for_call(host, args)?))
 }
 
 fn pc_credentials(host: &Host) -> Result<(String, u16, String), String> {
@@ -136,7 +223,10 @@ fn pc_credentials(host: &Host) -> Result<(String, u16, String), String> {
 }
 
 pub fn is_configured(host: &Host) -> bool {
-    tg_credentials(host).is_ok()
+    host.settings("telegram")
+        .get("bot_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 pub fn pc_configured(host: &Host) -> bool {
@@ -183,8 +273,15 @@ fn is_public_url(raw: &str) -> Result<reqwest::Url, String> {
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         let blocked = match ip {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local(),
+            IpAddr::V4(v4) => {
+                v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+            }
         };
         if blocked {
             return Err("Локальные IP-адреса в image_url запрещены.".into());
@@ -238,7 +335,10 @@ async fn tg_notify_error(client: &reqwest::Client, bot_token: &str, chat_id: &st
         .await;
 }
 
-async fn download_public_image(client: &reqwest::Client, raw_url: &str) -> Result<(Vec<u8>, String, String), String> {
+async fn download_public_image(
+    client: &reqwest::Client,
+    raw_url: &str,
+) -> Result<(Vec<u8>, String, String), String> {
     let url = is_public_url(raw_url)?;
     let resp = client
         .get(url)
@@ -247,7 +347,10 @@ async fn download_public_image(client: &reqwest::Client, raw_url: &str) -> Resul
         .await
         .map_err(|_| "Не удалось скачать изображение по ссылке.".to_owned())?;
     if !resp.status().is_success() {
-        return Err(format!("Сервер изображения вернул HTTP {}.", resp.status().as_u16()));
+        return Err(format!(
+            "Сервер изображения вернул HTTP {}.",
+            resp.status().as_u16()
+        ));
     }
     let ct = resp
         .headers()
@@ -278,7 +381,11 @@ async fn download_public_image(client: &reqwest::Client, raw_url: &str) -> Resul
     Ok((bytes.to_vec(), format!("image.{ext}"), mime.to_owned()))
 }
 
-async fn generate_image_bytes(host: &Host, store: &Store, prompt: &str) -> Result<(Vec<u8>, String, String), String> {
+async fn generate_image_bytes(
+    host: &Host,
+    store: &Store,
+    prompt: &str,
+) -> Result<(Vec<u8>, String, String), String> {
     let keys = store.with(|s| crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key));
     let key = keys
         .first()
@@ -323,17 +430,32 @@ async fn generate_image_bytes(host: &Host, store: &Store, prompt: &str) -> Resul
             }
         }
     }
-    Err(format!("Не удалось сгенерировать изображение: {}", crate::plugins::clip(&last_err, 140)))
+    Err(format!(
+        "Не удалось сгенерировать изображение: {}",
+        crate::plugins::clip(&last_err, 140)
+    ))
 }
 
 pub async fn send_image(host: &Arc<Host>, store: &Store, args: &Value) -> String {
-    let (bot_token, chat_id) = match tg_credentials(host) {
+    let (bot_token, chat_id) = match tg_credentials(host, args) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let image_url = args.get("image_url").and_then(Value::as_str).unwrap_or("").trim();
-    let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
-    let caption = args.get("caption").and_then(Value::as_str).unwrap_or("").trim();
+    let image_url = args
+        .get("image_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let caption = args
+        .get("caption")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let caption_clipped: String = caption.chars().take(900).collect();
 
     if image_url.is_empty() && prompt.is_empty() {
@@ -483,7 +605,7 @@ async fn run_screencast_upload(
 }
 
 pub async fn send_pc_capture(host: &Arc<Host>, args: &Value) -> String {
-    let (bot_token, chat_id) = match tg_credentials(host) {
+    let (bot_token, chat_id) = match tg_credentials(host, args) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -491,13 +613,19 @@ pub async fn send_pc_capture(host: &Arc<Host>, args: &Value) -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("screenshot");
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("screenshot");
     let scope = if args.get("scope").and_then(Value::as_str) == Some("window") {
         "window"
     } else {
         "monitor"
     };
-    let original_quality = args.get("original_quality").and_then(Value::as_bool).unwrap_or(false);
+    let original_quality = args
+        .get("original_quality")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let caption: String = args
         .get("caption")
         .and_then(Value::as_str)
@@ -539,7 +667,9 @@ pub async fn send_pc_capture(host: &Arc<Host>, args: &Value) -> String {
             .await;
             if let Ok(outcome) = wait_res {
                 return match outcome {
-                    Ok(()) => "Запись скринкаста завершена, готовое видео отправлено в Telegram.".into(),
+                    Ok(()) => {
+                        "Запись скринкаста завершена, готовое видео отправлено в Telegram.".into()
+                    }
                     Err(e) => e,
                 };
             }

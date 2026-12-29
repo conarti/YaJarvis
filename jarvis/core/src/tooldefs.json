@@ -717,5 +717,57 @@
    "type": "object"
   },
   "type": "function"
+ },
+ "speaker_settings": {
+  "name": "speaker_settings",
+  "type": "function",
+  "description": "Узнать или изменить повседневные настройки этой колонки. Для громкости музыки и Bluetooth используй music_volume и bt_volume (0–100), для общей громкости set_speaker_volume. bt_mix_enabled относится к текущей паре, если она создана, иначе к этой колонке. bt_volume_linked независим от смешивания. Критические настройки, учётные записи, доступ, VPN, модель ИИ, плагины и обновления меняются только в админке.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "get",
+      "set"
+     ]
+    },
+    "setting": {
+     "type": "string",
+     "enum": [
+      "bt_mix_enabled",
+      "bt_volume_linked",
+      "bt_volume",
+      "music_volume",
+      "voice_volume",
+      "wake_enabled",
+      "wake_interrupt",
+      "voice_barge_in",
+      "mic_gain_db",
+      "mic_boost_db",
+      "wake_sensitivity",
+      "smart_volume",
+      "alice_duck",
+      "music_eq",
+      "room_eq",
+      "led.enabled",
+      "led.brightness",
+      "led.bt_music",
+      "led.bt_display",
+      "modes.clock",
+      "modes.brightness",
+      "night.enabled"
+     ]
+    },
+    "value": {
+     "type": "string",
+     "description": "Значение в формате JSON для set: \"true\", \"false\", \"50\" или \"[0,0,0,0,0]\". Для get не нужно."
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "additionalProperties": false
+  }
  }
 }

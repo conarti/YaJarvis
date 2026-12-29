@@ -3,6 +3,16 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+static VOLUME_LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_volume_linked(linked: bool) {
+    VOLUME_LINKED.store(linked, std::sync::atomic::Ordering::Release);
+}
+
+fn sync_transport_volume(linked: bool, first: bool, changed: bool, echoed: bool) -> (bool, bool) {
+    (linked && first, linked && !first && changed && !echoed)
+}
+
 const RESUME: Duration = Duration::from_secs(120);
 const STALE: Duration = Duration::from_secs(8);
 
@@ -12,7 +22,8 @@ struct TransportSync {
     device: Option<String>,
     last_raw: Option<u8>,
     last_local_write: Option<(u8, Instant)>,
-    softvol_off_for: Option<String>,
+    softvol_device: Option<String>,
+    linked: Option<bool>,
 }
 
 static TRANSPORT_SYNC: std::sync::LazyLock<Mutex<TransportSync>> =
@@ -38,7 +49,7 @@ pub(crate) fn active_sink_mac() -> Option<String> {
 pub(crate) fn notify_local_speaker_volume_pct(pct: i64) {
     #[cfg(unix)]
     {
-        if super::is_source_mode() {
+        if super::is_source_mode() || !VOLUME_LINKED.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let target_raw = pct_to_bt_raw(pct);
@@ -54,6 +65,7 @@ pub(crate) fn notify_local_speaker_volume_pct(pct: i64) {
             path
         };
         std::thread::spawn(move || {
+            if !VOLUME_LINKED.load(std::sync::atomic::Ordering::Acquire) { return; }
             let value = format!("variant:uint16:{target_raw}");
             let _ = std::process::Command::new("dbus-send")
                 .args([
@@ -75,10 +87,10 @@ pub(crate) fn notify_local_speaker_volume_pct(pct: i64) {
 }
 
 #[cfg(unix)]
-async fn disable_bluealsa_sink_softvol(device_path: &str) {
-    let Some(dev_tail) = device_path.strip_prefix("/org/bluez/") else { return };
+async fn set_bluealsa_sink_softvol(device_path: &str, enabled: bool) -> bool {
+    let Some(dev_tail) = device_path.strip_prefix("/org/bluez/") else { return false };
     let pcm_path = format!("/org/bluealsa/{dev_tail}/a2dpsnk/source");
-    let _ = tokio::process::Command::new("dbus-send")
+    tokio::process::Command::new("dbus-send")
         .kill_on_drop(true)
         .args([
             "--system",
@@ -89,10 +101,11 @@ async fn disable_bluealsa_sink_softvol(device_path: &str) {
             "org.freedesktop.DBus.Properties.Set",
             "string:org.bluealsa.PCM1",
             "string:SoftVolume",
-            "variant:boolean:false",
+            if enabled { "variant:boolean:true" } else { "variant:boolean:false" },
         ])
         .output()
-        .await;
+        .await
+        .is_ok_and(|result| result.status.success())
 }
 
 #[cfg(test)]
@@ -692,15 +705,17 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
             });
             e.music.phone.0.lock().unwrap().update(next, Instant::now());
             if let Some((dev_path, tpath, raw)) = transport_info {
-                let mut need_softvol_off = false;
+                let linked = e.store.with(|s| s.bt_volume_linked);
+                let mut need_softvol_update = false;
                 let mut remote_pct_change: Option<i64> = None;
                 let mut push_station_to_bt: Option<i64> = None;
                 {
                     let mut st = TRANSPORT_SYNC.lock().unwrap();
-                    let first_for_transport = st.path.as_deref() != Some(tpath.as_str());
-                    if st.softvol_off_for.as_deref() != Some(dev_path.as_str()) || first_for_transport {
-                        st.softvol_off_for = Some(dev_path.clone());
-                        need_softvol_off = true;
+                    let first_for_transport = st.path.as_deref() != Some(tpath.as_str()) || st.linked != Some(linked);
+                    st.linked = Some(linked);
+                    if st.softvol_device.as_deref() != Some(dev_path.as_str()) || first_for_transport {
+                        st.softvol_device = Some(dev_path.clone());
+                        need_softvol_update = true;
                     }
                     st.device = Some(dev_path.clone());
                     st.path = Some(tpath);
@@ -708,10 +723,11 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                         at.elapsed() < Duration::from_millis(1800)
                             && (i16::from(wraw) - i16::from(raw)).abs() <= 2
                     });
+                    let (push_on_connect, follow_remote) = sync_transport_volume(linked, first_for_transport, st.last_raw != Some(raw), echoed_local);
                     if first_for_transport {
                         /* При первом подключении транспорта выравниваем ползунок источника с текущей громкостью колонки */
                         st.last_raw = Some(raw);
-                        if let Some(cur_pct) = crate::speakervol::speaker_percent() {
+                        if push_on_connect && let Some(cur_pct) = crate::speakervol::speaker_percent() {
                             let want_raw = pct_to_bt_raw(cur_pct);
                             if (i16::from(want_raw) - i16::from(raw)).abs() > 2 {
                                 push_station_to_bt = Some(cur_pct);
@@ -719,13 +735,16 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                         }
                     } else if st.last_raw != Some(raw) {
                         st.last_raw = Some(raw);
-                        if !echoed_local {
+                        if follow_remote {
                             remote_pct_change = Some(bt_raw_to_pct(raw));
                         }
                     }
                 }
-                if need_softvol_off {
-                    disable_bluealsa_sink_softvol(&dev_path).await;
+                if need_softvol_update {
+                    if !set_bluealsa_sink_softvol(&dev_path, !linked).await {
+                        // Retry after a transient D-Bus failure instead of leaving the old gain mode.
+                        TRANSPORT_SYNC.lock().unwrap().softvol_device = None;
+                    }
                     let bt_vol = e.store.with(|s| s.bt_volume);
                     let _ = tokio::task::spawn_blocking(move || {
                         crate::speakervol::apply_bluetooth_volume(bt_vol);
@@ -749,7 +768,7 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
                 st.last_raw = None;
                 if !connected {
                     st.device = None;
-                    st.softvol_off_for = None;
+                    st.softvol_device = None;
                 }
             }
             let previous = last.replace((connected, playing));
@@ -805,7 +824,7 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
             &e.store,
         )
         .await;
-        let conflict = e.music.phone.playing() && e.music.local_playing();
+        let conflict = !crate::multiroom::mix_enabled(&e.store) && e.music.phone.playing() && e.music.local_playing();
         if !conflict {
             last_pause = None;
         } else if !e.timers.is_ringing()

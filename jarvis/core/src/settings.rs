@@ -10,7 +10,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, RwLock, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
 };
@@ -932,7 +932,7 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
 pub const DEFAULT_BT_VOLUME: i64 = 100;
-pub const BT_VOLUME_RANGE: (i64, i64) = (10, 100);
+pub const BT_VOLUME_RANGE: (i64, i64) = (0, 100);
 fn default_bt_volume() -> i64 { DEFAULT_BT_VOLUME }
 pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
 /// Допустимая глубина приглушения музыки Алисы, дБ.
@@ -1040,6 +1040,10 @@ pub struct Settings {
     pub music_volume: i64,
     #[serde(default = "default_bt_volume")]
     pub bt_volume: i64,
+    #[serde(default)]
+    pub bt_mix_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bt_volume_linked: bool,
     /// Приглушать музыку Алисы, пока идёт разговор с Джарвисом.
     #[serde(default = "default_alice_duck")]
     pub alice_duck: bool,
@@ -1239,6 +1243,8 @@ impl Default for Settings {
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             bt_volume: DEFAULT_BT_VOLUME,
+            bt_mix_enabled: false,
+            bt_volume_linked: true,
             alice_duck: true,
             alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,
@@ -1677,12 +1683,23 @@ impl Hot {
 /// Хранилище настроек: читать можно без гонок (копия), менять — через update().
 #[derive(Clone)]
 pub struct Store {
+    writes:Arc<Mutex<usize>>,
     inner: Arc<RwLock<Settings>>,
     path: Arc<PathBuf>,
     hot: Arc<Hot>,
 }
 
+/// Scoped write freeze. Reads continue and writes return WouldBlock without waiting for this guard.
+pub struct FrozenUpdates {writes:Arc<Mutex<usize>>,release:bool}
+impl Drop for FrozenUpdates {fn drop(&mut self){if self.release{let mut n=self.writes.lock().unwrap();*n-=1;}}}
+impl FrozenUpdates {pub fn until_restart(mut self){self.release=false;}}
+
 impl Store {
+    pub fn freeze_updates(&self)->FrozenUpdates {
+        let _current=self.inner.write().unwrap();
+        *self.writes.lock().unwrap()+=1;
+        FrozenUpdates{writes:self.writes.clone(),release:true}
+    }
     pub fn open(path: impl AsRef<Path>) -> io::Result<Store> {
         let path = path.as_ref().to_path_buf();
         let data = match fs::read(&path) {
@@ -1693,7 +1710,7 @@ impl Store {
         let Some(data) = data else {
             let s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
             let hot = Arc::new(Hot::new(&s));
-            let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
+            let st = Store { writes:Arc::new(Mutex::new(0)), inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
             st.save(&st.inner.read().unwrap())?;
             st.apply_seed()?;
             return Ok(st);
@@ -1708,7 +1725,7 @@ impl Store {
             dirty = true;
         }
         let hot = Arc::new(Hot::new(&s));
-        let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
+        let st = Store { writes:Arc::new(Mutex::new(0)), inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
         if dirty {
             st.save(&st.inner.read().unwrap())?;
         }
@@ -1786,15 +1803,23 @@ impl Store {
     /// Изменить и сохранить. Ошибка в f — изменения откатываются.
     pub fn update<E: From<io::Error>>(&self, f: impl FnOnce(&mut Settings) -> Result<(), E>) -> Result<(), E> {
         let mut g = self.inner.write().unwrap();
+        let writes=self.writes.lock().unwrap();
+        if *writes>0{return Err(io::Error::new(io::ErrorKind::WouldBlock,"Настройки временно закрыты для обновления Stable").into());}
         let mut next = g.clone();
         f(&mut next)?;
-        self.save(&next)?;
+        self.save_unchecked(&next)?;
         self.hot.sync(&next);
         *g = next;
         Ok(())
     }
 
     fn save(&self, s: &Settings) -> io::Result<()> {
+        let writes=self.writes.lock().unwrap();
+        if *writes>0{return Err(io::Error::new(io::ErrorKind::WouldBlock,"Настройки временно закрыты для обновления Stable"));}
+        self.save_unchecked(s)
+    }
+    // Caller holds the Store write gate, including initial persistence and migrations.
+    fn save_unchecked(&self, s: &Settings) -> io::Result<()> {
         let data = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
@@ -2340,5 +2365,46 @@ mod stt_model_tests {
         assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
+    }
+}
+
+#[cfg(test)]
+mod bluetooth_mix_defaults {
+    #[test]
+    fn legacy_settings_keep_switching_and_linked_volume() {
+        let s: super::Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.bt_mix_enabled);
+        assert!(s.bt_volume_linked);
+    }
+    #[test]
+    fn sound_choices_survive_serialization_and_allow_mute() {
+        let s: super::Settings = serde_json::from_str(r#"{"bt_mix_enabled":true,"bt_volume_linked":false,"bt_volume":0,"music_volume":0}"#).unwrap();
+        let saved = serde_json::to_value(s).unwrap();
+        assert_eq!(saved["bt_volume_linked"], false);
+        assert_eq!(saved["bt_mix_enabled"], true);
+        assert_eq!(saved["bt_volume"], 0);
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::*;
+    fn fixture()->(Store,PathBuf){let dir=std::env::temp_dir().join(format!("store-freeze-{}",rand_hex(6)));fs::create_dir(&dir).unwrap();(Store::open(dir.join("settings.json")).unwrap(),dir)}
+    #[test]
+    fn frozen_updates_fail_before_closure_and_resume_after_drop(){
+        let(store,dir)=fixture();let before=fs::read(dir.join("settings.json")).unwrap();let old=store.get().volume;
+        let outer=store.freeze_updates();let inner=store.freeze_updates();
+        let called=AtomicBool::new(false);let result:io::Result<()>=store.clone().update(|s|{called.store(true,Ordering::Relaxed);s.volume=99;Ok(())});
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::WouldBlock);assert!(!called.load(Ordering::Relaxed));assert_eq!(store.get().volume,old);
+        assert!(store.save(&store.get()).is_err());drop(outer);assert!(store.update::<io::Error>(|_|Ok(())).is_err());drop(inner);
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(),before);
+        store.update::<io::Error>(|s|{s.volume=42;Ok(())}).unwrap();assert_eq!(store.get().volume,42);fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn freeze_waits_for_current_update_without_holding_a_lock_afterwards(){
+        let(store,dir)=fixture();let writer=store.clone();let(entered_tx,entered_rx)=std::sync::mpsc::channel();let(release_tx,release_rx)=std::sync::mpsc::channel();
+        let work=std::thread::spawn(move||writer.update::<io::Error>(|s|{entered_tx.send(()).unwrap();release_rx.recv().unwrap();s.volume=41;Ok(())}).unwrap());
+        entered_rx.recv().unwrap();let freezing=store.clone();let freeze=std::thread::spawn(move||freezing.freeze_updates());release_tx.send(()).unwrap();work.join().unwrap();
+        let guard=freeze.join().unwrap();assert_eq!(store.get().volume,41);assert_eq!(store.update::<io::Error>(|_|Ok(())).unwrap_err().kind(),io::ErrorKind::WouldBlock);drop(guard);store.update::<io::Error>(|_|Ok(())).unwrap();fs::remove_dir_all(dir).unwrap();
     }
 }

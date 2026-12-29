@@ -27,6 +27,7 @@ mod multiroom;
 mod acoustics;
 mod engine;
 mod fallback;
+mod family_profile;
 mod fastcmd;
 mod hardware;
 #[cfg(target_os = "linux")]
@@ -327,6 +328,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(e) = web::sale_prep::handoff::apply(&f.data, &store, hardware::station_model().id) {
+        log::error!("Не удалось завершить семейный перенос ({:?})", e.kind());
+        std::process::exit(1);
+    }
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
     logkeep::start(&f.data);
     log::info!("--- запуск {} ---", version());
@@ -375,6 +380,10 @@ fn info(store: &settings::Store) -> Value {
 async fn run(f: Flags, store: settings::Store) {
     let proxy = vpn::Proxy::new(store.clone());
     let music = Arc::new(music::Music::default());
+    {
+        let st = store.clone();
+        music.set_mix_mode(Box::new(move || multiroom::mix_enabled(&st)));
+    }
     {
         let st = store.clone();
         music.set_preferred_source(Box::new(move || {
@@ -513,15 +522,41 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();
-        if installing {
+        let startup = updates::Updater::new(f.data.clone(), store.clone(), host.clone());
+        let family = startup.family_enabled();
+        let mut start_family_plugins = true;
+        if family {
+            host.scan_family().await;
+            match startup.prepare_family_startup().await {
+                Ok(allowed) => {
+                    if !allowed {
+                        host.block_unverified_plugins();
+                    }
+                    start_family_plugins = allowed;
+                }
+                Err(why) => {
+                    log::error!("Не удалось подготовить выпуск Stable: {why}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if (installing || family) && start_family_plugins {
             host.load().await;
         }
+        if family {
+            if let Err(why) = startup.verify_family_startup() {
+                log::error!("Не удалось запустить выпуск Stable: {why}");
+                std::process::exit(1);
+            }
+        }
         tokio::spawn(async move {
-            if !installing {
+            if !installing && !family {
                 host.load_at_boot().await;
             }
             tokio::spawn(proxy.run(host.clone()));
-            host.clone().restore_pending_plugins().await;
+            if !family {
+                host.clone().restore_pending_plugins().await;
+            }
             vpn_sub::revalidate_cached_tcp_tls(&host, &store).await;
         });
     }
@@ -761,11 +796,13 @@ async fn run(f: Flags, store: settings::Store) {
         })
     });
     tools.music_fast = Some({
-        let (music, host) = (music.clone(), host.clone());
+        let (music, host, fast_store) = (music.clone(), host.clone(), store.clone());
         Arc::new(move |text| {
-            let (music, host) = (music.clone(), host.clone());
+            let (music, host, store) = (music.clone(), host.clone(), fast_store.clone());
             Box::pin(async move {
                 if music.phone.playing()
+                    && !music.mix_mode()
+                    && store.with(|s| s.bt_volume_linked)
                     && music.phone.volume_percent().is_none()
                     && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
                 {
@@ -1126,7 +1163,14 @@ async fn run(f: Flags, store: settings::Store) {
                 rt.spawn(async move {
                     // Телефон по Bluetooth — как на наушниках; иначе музыка Джарвиса.
                     if multiroom::house::in_call(){return;}
-                    if let Some(result) = app.engine.music.phone_command("toggle").await {
+                    if multiroom::follower_active() {
+                        app.engine.music.suppress_alice_button();
+                        if let Some(result) = multiroom::house::forward_mix_media("toggle").await {
+                            log::info!("кнопка стереопары: {}", result.unwrap_or_else(|error| error));
+                            return;
+                        }
+                    }
+                    if !multiroom::mix_enabled(&app.store) && let Some(result) = app.engine.music.phone_command("toggle").await {
                         log::info!("кнопка: Bluetooth — {}", result.unwrap_or_else(|_| "команда не принята"));
                         return;
                     }
@@ -1146,7 +1190,7 @@ async fn run(f: Flags, store: settings::Store) {
                     || buttons::media_grabbed()
                 {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    if app.engine.music.phone.playing() && app.engine.music.phone.volume_percent().is_none() {
+                    if app.engine.music.phone.playing() && !multiroom::mix_enabled(&app.store) && app.store.with(|s| s.bt_volume_linked) && app.engine.music.phone.volume_percent().is_none() {
                         let e = app.engine.clone();
                         app.engine.rt.spawn(async move {
                             if let Some(step) = e.music.phone.volume_step(delta).await {

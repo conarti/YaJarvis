@@ -288,11 +288,15 @@ pub(super) enum Local {
     Unpair,
     Toggle(&'static str, bool),
     Brightness(u8),
+    Settings(Value),
     Status,
 }
 
 pub(super) fn local(cmd: &str) -> Option<Local> {
     use Local::*;
+    if let Some(app) = super::app() && let Some(patch) = crate::tools::settings::local(cmd, &app.store) {
+        return Some(Settings(patch));
+    }
     for lead in [
         "назови эту колонку ",
         "назови колонку ",
@@ -393,6 +397,11 @@ pub(super) fn local(cmd: &str) -> Option<Local> {
 pub(super) async fn apply(app: &App, cmd: Local) -> ResultMsg<String> {
     use Local::*;
     match cmd {
+        Settings(patch) => {
+            crate::web::config::apply_settings(&app.store, &patch)?;
+            app.engine.leds.configure(&app.store.get().led_for());
+            Ok("Настройка сохранена.".into())
+        },
         Unpair => disconnect(app).await,
         Rename(name) => {
             let _guard = EDIT.lock().await;

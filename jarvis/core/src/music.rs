@@ -125,6 +125,7 @@ pub struct Music {
     playing_tx: tokio::sync::watch::Sender<bool>,
     active_tx: tokio::sync::watch::Sender<bool>,
     preferred: OnceLock<Box<dyn Fn() -> String + Send + Sync>>,
+    mix_mode: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -152,6 +153,7 @@ impl Default for Music {
             playing_tx: tokio::sync::watch::channel(false).0,
             active_tx: tokio::sync::watch::channel(false).0,
             preferred: OnceLock::new(),
+            mix_mode: OnceLock::new(),
         }
     }
 }
@@ -493,6 +495,18 @@ impl Music {
         let _ = self.preferred.set(f);
     }
 
+    pub fn set_mix_mode(&self, f: Box<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.mix_mode.set(f);
+    }
+
+    pub(crate) fn mix_mode(&self) -> bool {
+        self.mix_mode.get().is_some_and(|read| read())
+    }
+
+    async fn yield_phone_to_local(&self) -> Result<(), String> {
+        if self.mix_mode() { Ok(()) } else { self.phone.yield_to_local().await }
+    }
+
     pub fn active_provider_id(&self) -> Option<String> {
         self.active_provider.lock().unwrap().clone()
     }
@@ -661,7 +675,7 @@ impl Music {
 
     /// Возобновить музыку только по валидному токену голосовой паузы (если пользователь сам не менял состояние).
     pub async fn resume_if_voice_paused(&self, host: &Host, token: &VoicePauseToken) -> bool {
-        if self.phone.playing() { return false; }
+        if self.phone.playing() && !self.mix_mode() { return false; }
         let valid = {
             let mut vp = self.voice_pause.lock().unwrap();
             if vp.as_ref() == Some(token) && self.transport_seq.load(Ordering::Acquire) == token.seq {
@@ -861,7 +875,7 @@ impl Music {
     }
 
     pub async fn transport(&self, host: &Host, op: &str, args: Value) -> Result<(), String> {
-        if let Some(result) = self.phone_command(op).await {
+        if !self.mix_mode() && let Some(result) = self.phone_command(op).await {
             return result.map(|_| ());
         }
         self.transport_with_source(host, None, op, args).await
@@ -893,7 +907,7 @@ impl Music {
             && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related" | "like" | "dislike")
         {
             if matches!(op, "resume" | "next" | "prev" | "related") {
-                self.phone.yield_to_local().await?;
+                self.yield_phone_to_local().await?;
             }
             if !matches!(op, "like" | "dislike") {
                 self.bump_transport_seq();
@@ -932,7 +946,7 @@ impl Music {
 
     /// Ставит на паузу активный провайдер и музыку Алисы, сохраняя активный трек для продолжения.
     pub async fn pause_all(&self, host: &Host) {
-        if self.phone.playing() {
+        if self.phone.playing() && !self.mix_mode() {
             let _ = self.phone.control("pause", false).await;
         }
         self.pause_local(host).await;
@@ -940,7 +954,7 @@ impl Music {
 
     #[cfg(any(unix, test))]
     pub(crate) async fn pause_for_phone(&self, host: &Host) {
-        if self.phone.playing() && self.local_playing() {
+        if !self.mix_mode() && self.phone.playing() && self.local_playing() {
             log::info!("Bluetooth: телефон начал воспроизведение, ставлю музыку колонки на паузу");
             self.pause_local(host).await;
         }
@@ -1017,7 +1031,7 @@ impl Music {
     }
 
     pub async fn pause_button(&self, host: &Host) {
-        if self.phone.selected() { return; }
+        if self.phone.selected() && !self.mix_mode() { return; }
         let next = {
             let youtube = self.state.lock().unwrap();
             let alice = self.alice.lock().unwrap();
@@ -1043,8 +1057,16 @@ impl Music {
         self.button.lock().unwrap().at = Some(Instant::now());
     }
 
+    /// Explicit music transport for a listener in a mixed pair. Never selects the phone.
+    pub(crate) async fn local_music_toggle(&self, host: &Host) -> Result<(), String> {
+        let op = if self.local_playing() { "pause" }
+            else if self.state().paused || self.local_paused_recently() { "resume" }
+            else { return Err("На ведущей колонке нет музыки для переключения паузы.".into()); };
+        self.transport_with_source(host, None, op, Value::Null).await
+    }
+
     pub async fn remote_toggle(&self, host: &Host) -> Result<&'static str, String> {
-        if let Some(result) = self.phone_command("toggle").await {
+        if !self.mix_mode() && let Some(result) = self.phone_command("toggle").await {
             return result;
         }
         let op = {
@@ -1290,7 +1312,7 @@ impl Music {
         crate::multiroom::house::local_start(op, args["queue"] == true || op == "play" && !switch_active).await?;
         if !enqueue && ((switch_active && op != "propose") || matches!(op, "resume" | "next" | "prev")
             || (op == "related" && args["play"] == true)) {
-            self.phone.yield_to_local().await?;
+            self.yield_phone_to_local().await?;
         }
         self.init_history(&host.data_dir, std::slice::from_ref(&target));
         if op == "stop" {
@@ -1435,7 +1457,7 @@ impl Music {
         };
         let Some(st) = st.filter(|st| st.active || st.playing) else { return };
         if st.playing {
-            let _ = self.phone.yield_to_local().await;
+            let _ = self.yield_phone_to_local().await;
         }
         let prev = self.active_provider_id();
         if let Some(prev) = prev.filter(|p| p != provider_id)
@@ -1915,6 +1937,12 @@ impl Music {
         if deferred_stop(text) {
             return Some(DEFERRED_STOP_REPLY.into());
         }
+        if crate::multiroom::follower_active()
+            && let Some(op) = crate::multiroom::house::follower_mix_command(text)
+            && let Some(result) = crate::multiroom::house::forward_mix_media(op).await
+        {
+            return Some(result.unwrap_or_else(|error| error));
+        }
         let command = command(text);
         let normalized = fastcmd::norm_text(text);
         let explicit_music_noun = ["трек", "песн", "музык", "ролик", "видео", "клип"]
@@ -1939,6 +1967,7 @@ impl Music {
             });
         }
         if let Some((op, _, _)) = &command
+            && !self.mix_mode()
             && match_source_hint(&host.music_providers(), text).is_none()
             && let Some(result) = self.phone_command(op).await {
             return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
@@ -2617,7 +2646,7 @@ pub const MUSIC_DUCK_RATIO: f64 = 0.22;
 pub const MUSIC_DUCK_MAX_GAIN: f64 = 0.18;
 
 pub fn music_gain(percent: i64, duck: bool) -> f64 {
-    let base = MUSIC_MAX_GAIN * (percent.clamp(10, 100) as f64 / 100.0);
+    let base = MUSIC_MAX_GAIN * (percent.clamp(0, 100) as f64 / 100.0);
     if duck {
         (base * MUSIC_DUCK_RATIO).min(MUSIC_DUCK_MAX_GAIN)
     } else {
@@ -3914,7 +3943,9 @@ mod tests {
         assert!((music_gain(50, false) - 0.475).abs() < 1e-6);
         assert!((music_gain(100, false) - 0.95).abs() < 1e-6);
         assert!((music_gain(10, false) - 0.095).abs() < 1e-6);
-        assert!((music_gain(0, false) - 0.095).abs() < 1e-6);
+        assert_eq!(music_gain(0, false), 0.0);
+        assert_eq!(music_gain(0, true), 0.0);
+        assert_eq!(music_gain(-10, false), 0.0);
         assert!((music_gain(150, false) - 0.95).abs() < 1e-6);
 
         let d10 = music_gain(10, true);

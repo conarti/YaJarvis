@@ -3,7 +3,7 @@ use crate::{
     music::Music,
     plugins::{Hooks, Host},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 const DEVICE: &str = "/org/bluez/hci0/dev_F4_00_00_00_00_01";
 const OTHER: &str = "/org/bluez/hci0/dev_E4_10_10_10_10_12";
@@ -203,6 +203,48 @@ fn phone_volume_limits_do_not_wrap_or_claim_an_unknown_level() {
     assert_eq!(phone.volume_percent(), None);
 }
 
+#[cfg(feature = "lua")]
+#[tokio::test]
+async fn mix_keeps_bluetooth_playing_while_music_starts_pauses_and_resumes() {
+    let dir = std::env::temp_dir().join(format!("phone-mix-{}", crate::settings::rand_hex(6)));
+    let plugin = dir.join("plugins/youtube");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(dir.join("plugins.json"), r#"{"youtube":{"enabled":true}}"#).unwrap();
+    std::fs::write(plugin.join("plugin.json"), json!({
+        "id":"youtube","name":"YouTube","version":"0.1.0","kind":"lua",
+        "category":"media","main":"main.lua","provides":["music"]
+    }).to_string()).unwrap();
+    std::fs::write(plugin.join("main.lua"), r#"
+        local s = {active=true,cur={ID="video",Title="Курс"},pos=42}
+        return { music = function(req)
+            if req.op == "play" or req.op == "resume" then s.playing=true; s.paused=false
+            elseif req.op == "pause" then s.playing=false; s.paused=true end
+            return {state=s}
+        end }
+    "#).unwrap();
+    let host = Host::new(dir.clone(), Hooks::default());
+    host.load().await;
+    let music = Music::default();
+    music.set_mix_mode(Box::new(|| true));
+    music.phone.0.lock().unwrap().update(read_remote(&player(DEVICE, "playing"), None), Instant::now());
+    music.start_default(&host).await.unwrap();
+    assert!(music.local_playing() && music.phone.playing());
+    music.pause_for_phone(&host).await;
+    assert!(music.local_playing() && music.phone.playing());
+    assert_eq!(music.control(&host, "пауза").await.as_deref(), Some("Пауза."));
+    assert!(music.state().paused && music.phone.playing());
+    assert_eq!(music.state().pos, 42.0);
+    assert_eq!(music.control(&host, "продолжи").await.as_deref(), Some("Продолжаю."));
+    assert!(music.local_playing() && music.phone.playing());
+    music.transport(&host, "pause", Value::Null).await.unwrap();
+    assert!(music.state().paused && music.phone.playing());
+    music.transport(&host, "resume", Value::Null).await.unwrap();
+    music.pause_all(&host).await;
+    assert!(music.state().paused && music.phone.playing());
+    host.stop_all().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn absolute_volume_is_bound_to_the_playing_sink() {
     let v = r#"string "Volume"
@@ -212,4 +254,19 @@ fn absolute_volume_is_bound_to_the_playing_sink() {
     assert_eq!(remote.transport_volume, Some((format!("{DEVICE}/sep1/fd0"), 64)));
     assert!(read_remote(&data.replace("uint16 64","uint16 200"), None).unwrap().transport_volume.is_none());
     assert!(read_remote(&data.replace("110b", "110a"), None).is_none());
+}
+
+#[test]
+fn unlinked_volume_never_changes_the_station_or_device_on_connect() {
+    for first in [false, true] {
+        for changed in [false, true] {
+            for echo in [false, true] {
+                assert_eq!(super::sync_transport_volume(false, first, changed, echo), (false, false));
+            }
+        }
+    }
+    assert_eq!(super::sync_transport_volume(true, true, true, false), (true, false));
+    assert_eq!(super::sync_transport_volume(true, false, true, false), (false, true));
+    assert_eq!(super::sync_transport_volume(true, false, true, true), (false, false));
+    assert_eq!(super::sync_transport_volume(true, false, false, false), (false, false));
 }

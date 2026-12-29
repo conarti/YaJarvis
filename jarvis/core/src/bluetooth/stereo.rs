@@ -14,6 +14,23 @@ const CHUNK_BYTES: usize = 3840;
 
 static RELAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+// AVRCP may say "stopped" for a live system sound. A connection alone is not audio.
+static LAST_SIGNAL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn audible(pcm: &[u8]) -> bool {
+    pcm.chunks_exact(2).any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 8)
+}
+
+fn note_signal(pcm: &[u8]) {
+    if audible(pcm) {
+        *LAST_SIGNAL.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+pub(crate) fn recently_audible() -> bool {
+    LAST_SIGNAL.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+}
+
 pub(crate) fn is_relay_active() -> bool {
     RELAY_ACTIVE.load(Ordering::Acquire)
 }
@@ -178,12 +195,48 @@ impl Drop for SystemAplayGuard {
 }
 
 fn should_relay(e: &crate::engine::Engine) -> bool {
+    if crate::multiroom::mix_enabled(&e.store) {
+        return crate::multiroom::mixer::enabled() && e.music.phone.audio_streaming();
+    }
     !super::is_source_mode()
         && e.store.with(|s| s.bt_stereo_enabled)
         && crate::multiroom::can_route_bt()
         && e.music.phone.audio_streaming()
         && !e.music.local_playing()
         && !crate::multiroom::house::in_call()
+}
+
+#[cfg(unix)]
+async fn capture_into_mixer(engine: &Weak<crate::engine::Engine>) -> Result<(), String> {
+    let Some(input) = crate::multiroom::mixer::Input::bluetooth()? else { return Ok(()) };
+    let mac = super::media::active_sink_mac();
+    let mut capture = spawn_bluealsa_capture(mac.as_deref()).map_err(|e| e.to_string())?;
+    let mut reader = capture.stdout.take().ok_or("Нет потока Bluetooth")?;
+    let mut carry = Vec::<u8>::with_capacity(CHUNK_BYTES + 4);
+    let mut bytes = [0; CHUNK_BYTES];
+    loop {
+        if !engine.upgrade().is_some_and(|e| should_relay(&e))
+            || !crate::multiroom::mixer::enabled()
+            || mac != super::media::active_sink_mac() { break; }
+        match tokio::time::timeout(Duration::from_millis(160), reader.read(&mut bytes)).await {
+            Ok(Ok(0)) => break,
+            Ok(Err(err)) => return Err(err.to_string()),
+            Err(_) => {
+                input.clear();
+                carry.clear();
+            }
+            Ok(Ok(n)) => {
+                carry.extend_from_slice(&bytes[..n]);
+                let aligned = carry.len() & !3;
+                if aligned != 0 {
+                    note_signal(&carry[..aligned]);
+                    if !input.write(&carry[..aligned]).await? { break; }
+                    carry.drain(..aligned);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_gain_and_duck(pcm: &mut [u8], base_gain: f32, target_duck: f32, cur_duck: &mut f32) {
@@ -238,6 +291,7 @@ fn spawn_bluealsa_capture(mac: Option<&str>) -> std::io::Result<tokio::process::
 }
 
 pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf) {
+    crate::multiroom::mixer::init(engine.clone(), data_dir.clone());
     #[cfg(not(unix))]
     {
         let _ = (engine, data_dir);
@@ -256,10 +310,18 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
 
             /* Освобождаем PCM-поток bluealsa от системного bluealsa-aplay, чтобы раздавать оба канала синхронно через multiroom::Lead. */
             let mut guard = SystemAplayGuard::acquire(store.clone()).await;
+            if crate::multiroom::mixer::enabled() {
+                if let Err(error) = capture_into_mixer(&engine).await {
+                    log::warn!("Микшер: перезапускаю захват Bluetooth ({error})");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                guard.release().await;
+                continue;
+            }
             log::info!("Bluetooth стереопара: запущена трансляция на две колонки");
 
             while let Some(e) = engine.upgrade() {
-                if !should_relay(&e) {
+                if !should_relay(&e) || crate::multiroom::mixer::enabled() {
                     break;
                 }
                 let mac = super::media::active_sink_mac();
@@ -287,7 +349,7 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
 
                 loop {
                     let Some(e) = engine.upgrade() else { break };
-                    if !should_relay(&e) {
+                    if !should_relay(&e) || crate::multiroom::mixer::enabled() {
                         break;
                     }
                     let (low_lat, bt_vol, duck_on, duck_db) = e.store.with(|s| {
@@ -329,6 +391,7 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
                             if aligned == 0 {
                                 continue;
                             }
+                            note_signal(&carry[..aligned]);
                             if lead.is_none() {
                                 let buf_us = if low_lat_cur { LOW_LATENCY_BUF_US } else { STABLE_BUF_US };
                                 lead = crate::multiroom::Lead::connected_live(buf_us);
@@ -353,7 +416,7 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
                                     }
                                 }
                             }
-                            let base_gain = (bt_vol.clamp(10, 100) as f32) / 100.0;
+                            let base_gain = (bt_vol.clamp(0, 100) as f32) / 100.0;
                             let target_duck = if want_duck {
                                 10.0_f32.powf(-(duck_db.clamp(6, 30) as f32) / 20.0)
                             } else {
@@ -390,5 +453,15 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
             guard.release().await;
             log::info!("Bluetooth стереопара: возврат на прямой локальный вывод");
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    #[test]
+    fn silent_frames_do_not_block_stable() {
+        assert!(!super::audible(&[0; 120]));
+        assert!(!super::audible(&[1, 0, 255, 255]));
+        assert!(super::audible(&[0, 128]));
     }
 }

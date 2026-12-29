@@ -27,6 +27,7 @@ use tokio::{
 };
 
 pub mod house;
+pub(crate) mod mixer;
 const PORT: u16 = 42780;
 const FILE: &str = "speaker-group.json";
 const BUFFER: i64 = 260_000;
@@ -87,6 +88,8 @@ struct Config {
     sticky: bool,
     #[serde(default)]
     sync_volume: bool,
+    #[serde(default)]
+    bt_mix_enabled: bool,
 }
 
 impl Config {
@@ -142,6 +145,7 @@ struct Group {
     partners: Mutex<Vec<String>>,
     sticky: AtomicBool,
     sync_volume: AtomicBool,
+    bt_mix_enabled: AtomicBool,
     local_detached: AtomicBool,
     app: Weak<crate::web::Web>,
     tx: broadcast::Sender<Frame>,
@@ -210,6 +214,7 @@ fn install(app: &App, cfg: Option<Config>, save: bool) -> io::Result<()> {
             partners: Mutex::new(cfg.all_partners()),
             sticky: AtomicBool::new(cfg.sticky),
             sync_volume: AtomicBool::new(cfg.sync_volume),
+            bt_mix_enabled: AtomicBool::new(cfg.bt_mix_enabled),
             local_detached: AtomicBool::new(false),
             cfg,
             app: Arc::downgrade(app),
@@ -269,7 +274,7 @@ fn state() -> Value {
     };
     let output = *g.output.lock().unwrap();
     json!({"mode":if g.cfg.host.is_none() {"lead"}else{"follow"},"host":g.cfg.host,"side":output.side(),"local_only":output==Output::Local,
-        "sync_volume":g.sync_volume.load(Acquire),
+        "sync_volume":g.sync_volume.load(Acquire),"mix_enabled":g.bt_mix_enabled.load(Acquire),
         "listener_failed":g.listener_failed.load(Acquire),"delay":g.delay_ms(),"peers":g.peers.load(Acquire),"receiving":receiving(),"streaming":g.peers.load(Acquire)>0 && g.last.load(Acquire)>0 && (us() as u64).saturating_sub(g.last.load(Acquire))<600_000})
 }
 pub async fn status() -> Response {
@@ -298,6 +303,7 @@ pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response
                 partners: Vec::new(),
                 sticky: false,
                 sync_volume: false,
+                bt_mix_enabled: old.as_ref().is_some_and(|g| g.bt_mix_enabled.load(Acquire)),
                 delay,
             })
         }
@@ -329,6 +335,7 @@ pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response
                 partners: Vec::new(),
                 sticky: false,
                 sync_volume: false,
+                bt_mix_enabled: old.as_ref().is_some_and(|g| g.bt_mix_enabled.load(Acquire)),
                 delay,
             })
         }
@@ -347,6 +354,18 @@ pub async fn configure(State(app): State<App>, Json(v): Json<Value>) -> Response
             drop(_guard);
             if let Err(err) = house::apply_sync_volume_setting(&app, enabled).await {
                 return bad(err);
+            }
+            return reply(StatusCode::OK, state());
+        }
+        Some("mix") => {
+            let Some(enabled) = v.get("mix_enabled").or_else(|| v.get("enabled")).and_then(Value::as_bool) else {
+                return bad("Нужно логическое значение");
+            };
+            let Some(g) = old.filter(|g| g.cfg.host.is_none()) else {
+                return bad("Настройте смешивание на ведущей колонке");
+            };
+            if g.set_mix_enabled(enabled).is_err() {
+                return bad("Не удалось сохранить режим смешивания");
             }
             return reply(StatusCode::OK, state());
         }
@@ -897,11 +916,21 @@ impl Group {
         cfg.partners = list.into_iter().skip(1).collect();
         cfg.sticky = self.sticky.load(Acquire);
         cfg.sync_volume = self.sync_volume.load(Acquire);
+        cfg.bt_mix_enabled = self.bt_mix_enabled.load(Acquire);
         cfg
     }
 
     fn is_detached(&self) -> bool {
         self.local_detached.load(Acquire)
+    }
+
+    fn set_mix_enabled(&self, enabled: bool) -> io::Result<()> {
+        let app = self.app.upgrade().ok_or_else(invalid)?;
+        let mut cfg = self.config();
+        cfg.bt_mix_enabled = enabled;
+        crate::settings::write_atomic(&app.data_dir.join(FILE), &serde_json::to_vec(&cfg)?, 0o600)?;
+        self.bt_mix_enabled.store(enabled, Release);
+        Ok(())
     }
 
     fn set_sync_volume(&self, app: &App, enabled: bool) -> io::Result<()> {
@@ -958,6 +987,30 @@ pub fn can_route_bt() -> bool {
     current().is_some_and(|g| {
         g.routes_music() && *g.output.lock().unwrap() != Output::Local
     })
+}
+
+/// A shared pair keeps its own choice. Local playback uses the solo setting.
+pub(crate) fn mix_enabled(store: &crate::settings::Store) -> bool {
+    current().filter(|g| g.cfg.host.is_none() && *g.output.lock().unwrap() != Output::Local)
+        .map_or_else(|| store.with(|s| s.bt_mix_enabled), |g| g.bt_mix_enabled.load(Acquire))
+}
+
+pub(crate) fn mix_scope() -> &'static str {
+    if current().is_some_and(|g| g.cfg.host.is_none() && *g.output.lock().unwrap() != Output::Local) {
+        "pair"
+    } else { "speaker" }
+}
+
+pub(crate) fn set_mix_enabled(store: &crate::settings::Store, enabled: bool) -> Result<(), String> {
+    if current().is_some_and(|g| g.cfg.host.is_some() && !g.is_detached()) {
+        return Err("Настройте смешивание на ведущей колонке".into());
+    }
+    if let Some(g) = current().filter(|g| g.cfg.host.is_none() && *g.output.lock().unwrap() != Output::Local) {
+        g.set_mix_enabled(enabled).map_err(|_| "Не удалось сохранить режим смешивания пары".to_string())
+    } else {
+        store.update(|s| { s.bt_mix_enabled = enabled; Ok::<(), io::Error>(()) })
+            .map_err(|_| "Не удалось сохранить режим смешивания".to_string())
+    }
 }
 
 impl Lead {
@@ -1089,6 +1142,7 @@ impl Lead {
 pub(crate) struct PluginOutput {
     lead: Option<Lead>,
     eq: MusicEq,
+    mixed: Option<mixer::Input>,
 }
 
 impl PluginOutput {
@@ -1102,7 +1156,10 @@ impl PluginOutput {
         let bt_device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         if raw.is_empty() {
             if let Some(output) = slot {
-                if let Some(lead) = output.lead.as_mut() {
+                if let Some(input) = &output.mixed {
+                    input.finish().await;
+                    *slot = None;
+                } else if let Some(lead) = output.lead.as_mut() {
                     lead.output(&mut local).await.map_err(|e| e.to_string())?;
                     if lead.queue.is_empty() {
                         *slot = None;
@@ -1117,27 +1174,37 @@ impl PluginOutput {
             }
             return Ok(resp);
         }
-        let lead_now = Lead::connected();
+        let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
+        if bytes.len() < 4 || bytes.len() % 4 != 0 { return Err("PCM".into()); }
+        if mixer::enabled() {
+            if slot.as_ref().is_none_or(|s| s.mixed.is_none()) {
+                *slot = Some(Self { lead: None, eq: MusicEq::new(), mixed: mixer::Input::music()? });
+            }
+            if let Some(input) = slot.as_ref().and_then(|s| s.mixed.as_ref())
+                && input.write(&bytes).await? {
+                // Host output owns the samples. Returning them as well would
+                // cause the plugin's legacy ALSA writer to play a second copy.
+                return Ok(json!({"active":true,"paced":true,"pcm":""}));
+            }
+        }
+        if slot.as_ref().is_some_and(|s| s.mixed.is_some()) { *slot = None; }
+        let group_available = current().is_some_and(|g| g.routes_music());
         if slot.as_ref().is_some_and(|s| {
-            s.lead.as_ref().is_some_and(Lead::stale) || (s.lead.is_none() && lead_now.is_some())
+            s.lead.as_ref().is_some_and(Lead::stale) || (s.lead.is_none() && group_available)
         }) {
             // Buffer belongs to the old pair or transitioning between solo EQ and multiroom.
             *slot = None;
         }
         if slot.is_none() {
-            if let Some(lead) = lead_now {
-                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new() });
+            if let Some(lead) = Lead::connected() {
+                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), mixed: None });
             } else if crate::mp3_stream::eq_active() {
-                *slot = Some(Self { lead: None, eq: MusicEq::new() });
+                *slot = Some(Self { lead: None, eq: MusicEq::new(), mixed: None });
             }
         }
         let Some(output) = slot else {
             return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
         };
-        let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
-        if bytes.len() < 4 || bytes.len() % 4 != 0 {
-            return Err("PCM".into());
-        }
         let paced = if let Some(lead) = output.lead.as_mut() {
             lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
             true
@@ -1201,7 +1268,7 @@ mod tests {
         let mut cfg = Config {
             host: None, key: [2; 16], side: Side::Right, delay: -5,
             remote_only: false, local_only: false, partner: Some("partner".into()),
-            partners: Vec::new(), sticky: false, sync_volume: false,
+            partners: Vec::new(), sticky: false, sync_volume: false, bt_mix_enabled: true,
         };
         for wanted in [Output::Remote, Output::Local, Output::Shared(Side::Left)] {
             cfg = serde_json::from_slice(&serde_json::to_vec(&wanted.apply(&cfg)).unwrap()).unwrap();
@@ -1209,6 +1276,7 @@ mod tests {
             assert!(!(cfg.local_only && cfg.remote_only));
             assert_eq!(cfg.partner.as_deref(), Some("partner"));
             assert_eq!(cfg.delay, -5);
+            assert!(cfg.bt_mix_enabled);
         }
     }
 
@@ -1224,6 +1292,7 @@ mod tests {
         let cfg: Config = serde_json::from_value(legacy).unwrap();
         assert_eq!(cfg.all_partners(), vec!["p1"]);
         assert!(!cfg.sticky);
+        assert!(!cfg.bt_mix_enabled);
 
         let multi = Config {
             partners: vec!["p1".into(), "p2".into(), "p3".into(), "p2".into()],
@@ -1240,7 +1309,7 @@ mod tests {
             cfg: Config {
                 host: None, key: [3; 16], side: Side::Both, delay: 0,
                 remote_only: false, local_only: false, partner: Some("listener".into()),
-                partners: Vec::new(), sticky: false, sync_volume: false,
+                partners: Vec::new(), sticky: false, sync_volume: false, bt_mix_enabled: false,
             },
             delay: AtomicI64::new(0),
             stream_seq: AtomicU64::new(1),
@@ -1248,6 +1317,7 @@ mod tests {
             partners: Mutex::new(vec!["listener".into()]),
             sticky: AtomicBool::new(false),
             sync_volume: AtomicBool::new(false),
+            bt_mix_enabled: AtomicBool::new(false),
             local_detached: AtomicBool::new(false),
             app: Weak::new(),
             tx: broadcast::channel(24).0,
@@ -1295,6 +1365,7 @@ mod tests {
                 partners: Vec::new(),
                 sticky: false,
                 sync_volume: false,
+                bt_mix_enabled: false,
             },
             delay: AtomicI64::new(0),
             stream_seq: AtomicU64::new(0),
@@ -1302,6 +1373,7 @@ mod tests {
             partners: Mutex::new(vec!["lead".into()]),
             sticky: AtomicBool::new(false),
             sync_volume: AtomicBool::new(false),
+            bt_mix_enabled: AtomicBool::new(false),
             local_detached: AtomicBool::new(false),
             app: Weak::new(),
             tx: broadcast::channel(4).0,
@@ -1327,7 +1399,25 @@ mod tests {
         assert_eq!(clock.offset, -497_000);
         /* Во время воспроизведения плавный дрейф кварца выбирается шагом до 250 мкс без сброса ALSA. */
         let mut live = ClockSync::new(10_000);
-        live.observe(5_000_000, 4_992_000, 5_004_000, true);
+        // Midpoint is 5_002_000: this measures an 11 ms offset, 1 ms
+        // ahead of our estimate. An offset of 10 ms would measure no drift.
+        live.observe(5_000_000, 4_991_000, 5_004_000, true);
         assert_eq!(live.offset, 10_250);
+        for n in 1..=3 {
+            let t0 = 5_000_000 + n * 1_000_000;
+            live.observe(t0, t0 - 9_000, t0 + 4_000, true);
+            assert_eq!(live.offset, 10_250 + n * 250);
+        }
+        // A noisier but accepted RTT must not displace the clean sample.
+        live.observe(9_000_000, 8_980_000, 9_020_000, true);
+        assert_eq!(live.offset, 11_000);
+        // When the clean window moves on, negative drift has the same bound.
+        for n in 0..8 {
+            let t0 = 10_000_000 + n * 1_000_000;
+            let previous = live.offset;
+            live.observe(t0, t0 - 8_000, t0 + 4_000, true);
+            assert!((0..=250).contains(&(previous - live.offset)));
+        }
+        assert_eq!(live.offset, 10_500);
     }
 }

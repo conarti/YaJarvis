@@ -52,6 +52,7 @@ fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
 }
 
 pub async fn install(State(app): State<App>, body: Bytes) -> Response {
+    if app.updater.family_enabled() {return bad("Версии плагинов закреплены выпуском Stable");}
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let Ok(req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
     let repo = if req.repo.is_empty() { crate::DEFAULT_REPO } else { &req.repo };
@@ -67,6 +68,7 @@ pub async fn install(State(app): State<App>, body: Bytes) -> Response {
 }
 
 pub async fn upload(State(app): State<App>, body: Bytes) -> Response {
+    if app.updater.family_enabled() {return bad("Версии плагинов закреплены выпуском Stable");}
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.install(&body, "file", false).await {
         Ok(result) => installed(app, result, operation),
@@ -82,6 +84,7 @@ fn installed(app: App, result: Installation, operation: MutexGuard<'static, ()>)
 }
 
 pub async fn update_all(State(app): State<App>, Json(mut requests): Json<Vec<InstallRequest>>) -> Response {
+    if app.updater.family_enabled() {return bad("Версии плагинов закреплены выпуском Stable");}
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     if requests.len() > 64 {
         return bad("Слишком много плагинов в одном обновлении");
@@ -103,7 +106,13 @@ struct Batch {
 }
 
 pub(super) fn idle(app: &App) -> bool {
-    !app.engine.talking() && !app.engine.music.playing()
+    !app.engine.talking()
+        && !app.engine.music.playing()
+        && !crate::bluetooth::stereo::recently_audible()
+        && !crate::multiroom::house::in_call()
+        && !app.timers.is_ringing()
+        && !app.engine.is_alarm_streaming()
+        && !app.engine.is_alarm_previewing()
 }
 
 async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bool) -> Batch {
@@ -166,6 +175,7 @@ fn automatic_requests(installed: &[Value], catalog: &[Value], official: bool, co
 }
 
 pub(super) async fn automatic(app: &App) -> bool {
+    if app.updater.family_enabled() {return false;}
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return false; };
     let (official, community) = app.store.with(|s| (s.auto_official_plugins(), s.auto_community_plugins()));
     let installed = app.plugins.list();
@@ -286,6 +296,7 @@ pub async fn icon(State(app): State<App>, Path(id): Path<String>) -> Response {
 }
 
 pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if app.updater.family_enabled() {return bad("Состав плагинов закреплён выпуском Stable");}
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {
         Ok(()) => {

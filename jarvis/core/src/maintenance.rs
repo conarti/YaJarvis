@@ -153,7 +153,7 @@ pub fn spawn(app: &App) {
 
 async fn tick(app: &App) {
     let (enabled, night) = app.store.with(|s| (s.maintenance, s.night.clone()));
-    if !enabled {
+    if !enabled || app.updater.family_mutating() {
         return;
     }
     let Some(date) = night_of(app.store.now().datetime(), window(&night)) else { return };

@@ -1,3 +1,4 @@
+pub(crate) mod handoff;
 use super::{App, bad, reply};
 use axum::{Json, extract::State, http::StatusCode, response::Response};
 use serde::Deserialize;

@@ -506,6 +506,7 @@ enum Request {
     SetVolume { key: [u8; 16], percent: i64 },
     SetSyncVolume { key: [u8; 16], enabled: bool },
     Media { key: [u8; 16], op: String },
+    MediaIfMix { key: [u8; 16], op: String },
 }
 async fn listen() -> io::Result<()> {
     let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HOME_PORT)).await?;
@@ -533,6 +534,7 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
     let std::net::IpAddr::V4(ip) = link.socket.peer_addr()?.ip() else {
         return Err(invalid());
     };
+    let mix_only = matches!(&req, Request::MediaIfMix { .. });
     let res = match req {
         Request::Ping => Ok(NOTE_CAPABILITY.into()),
         Request::SyncV1(offer) => {
@@ -686,6 +688,7 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
                         partners: Vec::new(),
                         sticky: false,
                         sync_volume: home().is_some_and(|h| h.sync_volume),
+                        bt_mix_enabled: current().is_some_and(|g| g.bt_mix_enabled.load(Acquire)),
                     }),
                     true,
                 )?;
@@ -756,7 +759,7 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             }
             Ok("Готово".into())
         }
-        Request::Media { key, op } => {
+        Request::Media { key, op } | Request::MediaIfMix { key, op } => {
             let Some(g) = current().filter(|g| g.cfg.host.is_none() && g.cfg.key == key) else {
                 return link.answer(Err(LOST.into())).await;
             };
@@ -767,11 +770,21 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             if !matches!(op.as_str(), "toggle" | "pause" | "resume" | "next" | "prev") {
                 return link.answer(Err("Неизвестная команда".into())).await;
             }
+            if mix_only && !crate::multiroom::mix_enabled(&app.store) {
+                return link.answer(Ok(MIX_DISABLED.into())).await;
+            }
             if app.timers.is_ringing() || call().is_some() {
                 return link.answer(Err(BUSY.into())).await;
             }
             ADDRESSED_PLAY
                 .scope((), async {
+                    if mix_only {
+                        return if op == "toggle" {
+                            app.engine.music.local_music_toggle(&app.plugins).await.map(|_| "Готово".into())
+                        } else {
+                            app.engine.music.transport_with_source(&app.plugins, None, &op, Value::Null).await.map(|_| "Готово".into())
+                        };
+                    }
                     match op.as_str() {
                         "toggle" => app.engine.music.remote_toggle(&app.plugins).await.map(|_| "Готово".into()),
                         "next" | "prev" => app
@@ -1462,6 +1475,7 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         partners: Vec::new(),
         sticky: op != "move",
         sync_volume: home().is_some_and(|h| h.sync_volume),
+        bt_mix_enabled: old.as_ref().is_some_and(|cfg| cfg.bt_mix_enabled),
     };
     request(p, Request::Ping, &[]).await?;
     install(app, Some(cfg), true).map_err(|_| LOST)?;
@@ -1763,6 +1777,42 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
     }
 }
 
+const MIX_DISABLED: &str = "mix_disabled";
+
+pub(crate) fn follower_mix_command(text: &str) -> Option<&'static str> {
+    let normalized = norm_text(text);
+    if ["bluetooth", "блютуз", "блютус", "телефон"].iter().any(|word| normalized.contains(word)) {
+        return None;
+    }
+    crate::music::command(&normalized).map(|(op, _, _)| op)
+        .filter(|op| matches!(*op, "pause" | "resume"))
+}
+
+async fn request_mix_media<F, Fut>(key: [u8; 16], op: &str, send: F) -> Option<ResultMsg<String>>
+where F: FnOnce(Request) -> Fut, Fut: std::future::Future<Output = ResultMsg<String>> {
+    if !matches!(op, "toggle" | "pause" | "resume") {
+        return Some(Err("Неизвестная команда".into()));
+    }
+    match send(Request::MediaIfMix { key, op: op.to_owned() }).await {
+        Ok(reply) if reply == MIX_DISABLED => None,
+        result => Some(result),
+    }
+}
+
+/// None means the leader explicitly confirmed ordinary playback, so legacy controls may continue.
+/// A failed or uncertain request must not detach the pair or act on a different player.
+pub(crate) async fn forward_mix_media(op: &str) -> Option<ResultMsg<String>> {
+    let g = current().filter(|g| g.cfg.host.is_some() && !g.is_detached())?;
+    let lead = paired_lead(&g).ok().or_else(|| {
+        peers().into_iter().find(|peer| Some(peer.ip) == g.cfg.host && peer.seen.elapsed() < Duration::from_secs(20))
+    });
+    let Some(lead) = lead else { return Some(Err(LOST.into())); };
+    request_mix_media(g.cfg.key, op, |request_body| async move {
+        timeout(Duration::from_secs(3), request(&lead, request_body, &[])).await
+            .unwrap_or_else(|_| Err(LOST.into()))
+    }).await
+}
+
 pub(crate) async fn forward_media(op: &str) -> bool {
     let Some(g) = current().filter(|g| g.cfg.host.is_some() && g.peers.load(Acquire) > 0) else {
         return false;
@@ -1956,6 +2006,7 @@ pub(crate) async fn set_stereo_mode(partner_id: &str, mode: &str) -> ResultMsg<V
         partners: Vec::new(),
         sticky: true,
         sync_volume: sync_vol,
+        bt_mix_enabled: old.as_ref().is_some_and(|cfg| cfg.bt_mix_enabled),
     };
     install(&app, Some(cfg), true).map_err(|_| LOST.to_string())?;
     let result = request(&partner, Request::Listen(key), &[]).await;
@@ -2132,6 +2183,7 @@ pub(crate) async fn set_physical_outputs(play_local: bool, peer_ids: &[String]) 
         partners: next_ids.iter().skip(1).cloned().collect(),
         sticky: true,
         sync_volume: sync_vol,
+        bt_mix_enabled: old.as_ref().is_some_and(|cfg| cfg.bt_mix_enabled),
     };
     install(&app, Some(cfg), true).map_err(|_| LOST.to_string())?;
     let mut invited: Vec<Peer> = Vec::new();
@@ -3578,5 +3630,32 @@ mod tests {
             assert_eq!(l.read().await.unwrap(), vec![i; 640]);
         }
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod mixed_follower_controls {
+    use super::*;
+
+    #[tokio::test]
+    async fn mix_forward_only_falls_back_after_explicit_disabled_reply() {
+        let key = [42; 16];
+        let result = request_mix_media(key, "pause", |request| async move {
+            assert!(matches!(request, Request::MediaIfMix { key: k, ref op } if k == key && op == "pause"));
+            Ok("Готово".into())
+        }).await;
+        assert_eq!(result, Some(Ok("Готово".into())));
+        assert_eq!(request_mix_media(key, "toggle", |_| async { Ok(MIX_DISABLED.into()) }).await, None);
+        assert!(request_mix_media(key, "toggle", |_| async { Err(LOST.into()) }).await.unwrap().is_err());
+        assert!(request_mix_media(key, "forget", |_| async { panic!("invalid command must not be sent") }).await.unwrap().is_err());
+    }
+
+    #[test]
+    fn follower_voice_never_redirects_explicit_bluetooth_or_other_intents() {
+        assert_eq!(follower_mix_command("пауза"), Some("pause"));
+        assert_eq!(follower_mix_command("продолжи"), Some("resume"));
+        assert_eq!(follower_mix_command("пауза по Bluetooth"), None);
+        assert_eq!(follower_mix_command("напомни завтра поставить музыку на паузу"), None);
+        assert_eq!(follower_mix_command("дальше"), None);
     }
 }

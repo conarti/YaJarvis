@@ -12,7 +12,7 @@ pub(crate) mod auth;
 pub(crate) mod backup;
 pub(crate) mod sale_prep;
 mod chatgpt;
-mod config;
+pub(crate) mod config;
 mod console;
 pub(crate) mod diagnostics;
 mod device;
@@ -177,6 +177,7 @@ pub fn router(app: App) -> Router {
         .route("/api/update", get(update::get).put(update::put))
         .route("/api/update/check", post(update::check))
         .route("/api/update/install", post(update::install))
+        .route("/api/update/rollback", post(update::rollback))
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))
         .route("/api/stats", get(diagnostics::stats))
         .route("/api/logs", get(diagnostics::logs))
@@ -361,12 +362,14 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_ha_bridge));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {
+            static INSTANCE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             Json(json!({
                 "ready": true,
                 "version": crate::version(),
                 "mic": app.engine.mic.online(),
                 "modules": crate::plugins::compiled_modules(),
                 "boot_id": crate::plugins::install::boot_id(),
+                "instance_id": INSTANCE_ID.get_or_init(|| crate::settings::rand_hex(16)),
             }))
         }))
         .route("/api/login", post(auth::login))
@@ -406,6 +409,9 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
     if req.method() != Method::GET && !has_bearer && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
         return (StatusCode::FORBIDDEN, "нужен заголовок X-Jarvis").into_response();
+    }
+    if app.updater.family_mutating() && req.method() != Method::GET && req.uri().path() != "/api/login" {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"Идёт установка Stable"}));
     }
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();

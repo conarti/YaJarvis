@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod family;
 pub mod model;
 pub mod quasar;
 
@@ -29,6 +30,8 @@ pub struct Image {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_release_id: Option<u64>,
     pub version: String,
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

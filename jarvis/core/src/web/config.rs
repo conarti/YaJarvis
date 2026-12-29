@@ -66,6 +66,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "voice_volume",
         "music_volume",
         "bt_volume",
+        "bt_mix_enabled",
+        "bt_volume_linked",
         "alice_duck",
         "alice_duck_db",
         "lan_only",
@@ -317,7 +319,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.mic_gain_db = next.mic_gain_db.clamp(MIC_GAIN_DB.0, MIC_GAIN_DB.1);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
-    next.music_volume = next.music_volume.clamp(10, 100);
+    next.music_volume = next.music_volume.clamp(0, 100);
     next.bt_volume = next.bt_volume.clamp(crate::settings::BT_VOLUME_RANGE.0, crate::settings::BT_VOLUME_RANGE.1);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
@@ -374,29 +376,42 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     *s = next;
     Ok(())
 }
-pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response {
-    if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
-        return bad(e.to_string());
+/// Shared validation and runtime effects for the panel and the limited voice tool.
+pub(crate) fn apply_settings(store: &crate::settings::Store, v: &Value) -> Result<(), String> {
+    if let Some(enabled) = v.get("bt_mix_enabled") {
+        if v.as_object().is_none_or(|o| o.len() != 1) {
+            return Err("Меняйте смешивание отдельно от других настроек.".into());
+        }
+        return crate::multiroom::set_mix_enabled(store, enabled.as_bool().ok_or("Нужно логическое значение")?);
     }
-    let s = app.store.get();
+    store.update(|s| patch_settings(s, v)).map_err(|e| e.to_string())?;
+    let s = store.get();
     crate::jlog::set_timezone(&s.timezone);
-    app.engine.leds.configure(&s.led_for());
     crate::mp3_stream::set_eq(s.music_eq);
     crate::mp3_stream::set_room(s.room_eq);
     crate::bluetooth::sync_settings(&s);
     if v.get("bt_volume").is_some() {
-        let bt_vol = s.bt_volume;
-        tokio::task::spawn_blocking(move || crate::speakervol::apply_bluetooth_volume(bt_vol));
+        crate::speakervol::apply_bluetooth_volume(s.bt_volume);
     }
+    if v.get("night").is_some() {
+        crate::speakervol::night_cap(store);
+    }
+    Ok(())
+}
+
+pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    let (store, patch) = (app.store.clone(), v.clone());
+    match tokio::task::spawn_blocking(move || apply_settings(&store, &patch)).await {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => return bad(e),
+        Err(_) => return bad("Не удалось применить настройки"),
+    }
+    app.engine.leds.configure(&app.store.get().led_for());
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
     }
     if v.get("local_domain").is_some() {
         app.mdns.notify_config_change();
-    }
-    if v.get("night").is_some() {
-        let store = app.store.clone();
-        tokio::task::spawn_blocking(move || crate::speakervol::night_cap(&store));
     }
     ok()
 }
@@ -789,7 +804,7 @@ mod tests {
         .unwrap();
         assert_eq!(s.password_hash, "secret");
         assert_eq!(s.volume, 100);
-        assert_eq!(s.music_volume, 10);
+        assert_eq!(s.music_volume, 5);
         assert!(!s.alice_duck);
         assert_eq!(s.alice_duck_db, 30);
         assert_eq!(s.train_limit_mb, 100);
@@ -881,5 +896,39 @@ mod tests {
         assert!(patch_settings(&mut s, &json!({"vpn": {"plugin:../evil": true}})).is_err());
         assert!(patch_settings(&mut s, &json!({"vpn": {"plugin:": true}})).is_err());
         assert!(patch_settings(&mut s, &json!({"vpn": {"unknown_svc": true}})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod everyday_sound_tests {
+    use super::*;
+    #[test]
+    fn patch_sound_accepts_zero_and_rejects_bad_types_atomically() {
+        let mut s = Settings::default();
+        patch_settings(&mut s, &json!({"music_volume":0,"bt_volume":0,"bt_volume_linked":false})).unwrap();
+        assert_eq!((s.music_volume, s.bt_volume, s.bt_volume_linked), (0,0,false));
+        assert!(patch_settings(&mut s, &json!({"music_volume":50,"bt_volume_linked":"false"})).is_err());
+        assert_eq!(s.music_volume, 0);
+        assert!(!s.bt_volume_linked);
+    }
+}
+
+#[cfg(test)]
+mod voice_panel_consistency_tests {
+    use super::*;
+    #[test]
+    fn voice_and_panel_validate_independent_mix_and_link_choices_identically() {
+        for (key, value) in [("bt_volume_linked", json!(false)), ("bt_mix_enabled", json!(true))] {
+            let voice_patch = crate::tools::settings::patch(key, &value).unwrap();
+            let mut voice = Settings::default();
+            let mut panel = Settings::default();
+            patch_settings(&mut voice, &voice_patch).unwrap();
+            patch_settings(&mut panel, &json!({key:value})).unwrap();
+            assert_eq!(voice.bt_mix_enabled, panel.bt_mix_enabled);
+            assert_eq!(voice.bt_volume_linked, panel.bt_volume_linked);
+            if key == "bt_volume_linked" { assert!(!voice.bt_mix_enabled); }
+            else { assert!(voice.bt_volume_linked); }
+        }
+        assert!(crate::tools::settings::patch("update_auto", &json!(true)).is_err());
     }
 }

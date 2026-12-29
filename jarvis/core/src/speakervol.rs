@@ -432,10 +432,10 @@ pub fn set_volume_from_bluetooth_pct(pct: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Выставить уровень ALSA-регулятора `Bluetooth Master` (10..100%).
+/// Выставить уровень ALSA-регулятора `Bluetooth Master` (0..100%).
 /// По умолчанию 100% = 0 дБ (убирает заводское занижение -3 дБ на Станции Миди).
 pub fn apply_bluetooth_volume(pct: i64) {
-    let pct = pct.clamp(10, 100);
+    let pct = pct.clamp(0, 100);
     let _ = run_amixer(&["sset", "Bluetooth Master", &format!("{pct}%")]);
 }
 

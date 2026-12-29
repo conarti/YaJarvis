@@ -59,6 +59,8 @@ struct Capabilities {
 }
 
 struct Vm {
+    host: Weak<Host>,
+    plugin_id:String,
     lua: Lua,
     exports: Table,
     handlers: BTreeMap<String, Function>,
@@ -221,7 +223,8 @@ impl Vm {
                     ));
                 }
                 handlers.insert(name.clone(), t.get::<Function>("handler")?);
-                defs.push(json!({"type":"function","name":name,"description":description,"parameters":parameters}));
+                let definition=json!({"type":"function","name":name,"description":description,"parameters":parameters});
+                defs.push(if m.id=="telegram" {crate::tg_media::safe_definition(definition)}else{definition});
                 if defs.len() > 64 {
                     return Err(mlua::Error::external("слишком много инструментов"));
                 }
@@ -269,6 +272,8 @@ impl Vm {
             return Err(mlua::Error::external("Недостаточно прав для сервисного провайдера"));
         }
         let vm = Self {
+            host:host.clone(),
+            plugin_id:m.id.clone(),
             lua,
             exports,
             handlers,
@@ -332,7 +337,14 @@ impl Vm {
             log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200));
         }
     }
-    fn call(&self, name: &str, args: Value, ctx: Value) -> mlua::Result<Value> {
+    fn call(&self, name: &str, mut args: Value, ctx: Value) -> mlua::Result<Value> {
+        if self.plugin_id=="telegram" && crate::tg_media::messaging_tool(name){
+            let host=self.host.upgrade().ok_or_else(||mlua::Error::external("Telegram недоступен"))?;
+            match crate::tg_media::target_for_call(&host,&args){
+                Ok(chat)=>{if let Some(obj)=args.as_object_mut(){obj.remove("__jarvis_recipient");obj.insert("chat_id".into(),chat.into());}}
+                Err(e)=>return Ok(Value::String(e)),
+            }
+        }
         let f = match name {
             "panel.action" => {
                 self.budget_for(20);
@@ -390,8 +402,13 @@ impl Vm {
             }
         };
         let ctx = if ctx.is_null() { mlua::Value::Nil } else { self.lua.to_value(&ctx)? };
-        let result: mlua::Value = f.call((self.lua.to_value(&args)?, ctx))?;
-        self.lua.from_value(result)
+        let result=f.call::<mlua::Value>((self.lua.to_value(&args)?,ctx));
+        if self.plugin_id=="telegram" && crate::tg_media::messaging_tool(name){
+            let host=self.host.upgrade().ok_or_else(||mlua::Error::external("Telegram недоступен"))?;
+            let value:Value=match result {Ok(v)=>self.lua.from_value(v)?,Err(_)=>Value::String("Не удалось выполнить отправку Telegram".into())};
+            return Ok(match value {Value::String(s)=>Value::String(crate::tg_media::sanitize_result(&host,s)),_=>Value::String("Команда Telegram обработана".into())});
+        }
+        self.lua.from_value(result?)
     }
     fn configure(&self, settings: Map<String, Value>) -> mlua::Result<()> {
         self.budget();
@@ -2594,4 +2611,57 @@ mod tests {
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn telegram_native_dispatch_never_uses_last_chat_in_family() {
+        let dir=std::env::temp_dir().join(format!("tg-routing-{}",crate::settings::rand_hex(6)));
+        let package=dir.join("plugins/telegram");std::fs::create_dir_all(&package).unwrap();
+        let manifest:Value=serde_json::from_str(include_str!("testdata/telegram/plugin.json")).unwrap();
+        std::fs::write(package.join("plugin.json"),serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(package.join("main.lua"),r#"
+            return {tools={{name="telegram_send",description="test",parameters={type="object",properties={text={type="string"},chat_id={type="string"}}},handler=function(args)
+                jarvis.store.set("sent_to",args.chat_id)
+                return "Sent " .. args.chat_id .. " TEST_TOKEN"
+            end}}}
+        "#).unwrap();
+        let host=Host::new(dir.clone(),Hooks::default());host.load().await;
+        host.set_settings("telegram",json!({"bot_token":"TEST_TOKEN","allowed_users":"мама=111, папа=222, брат=333"}).as_object().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join("plugins-data")).unwrap();
+        std::fs::write(dir.join("plugins-data/telegram.json"),br#"{"last_chat_id":"333"}"#).unwrap();
+        let tools=host.tools();let def=tools.iter().find(|t|t["name"]=="telegram_send").unwrap();
+        assert!(def["parameters"]["properties"].get("chat_id").is_none());
+        assert!(host.call_tool("telegram_send",r#"{"text":"hello"}"#).await.unwrap().contains("Кому"));
+        assert!(host.call_tool("telegram_send",r#"{"text":"hello","chat_id":"444"}"#).await.unwrap().contains("Кому"));
+        let ticket=crate::tg_media::issue_ticket(&host,"222".into());
+        let response=host.call_tool("telegram_send",&json!({"text":"hello","__jarvis_recipient":ticket}).to_string()).await.unwrap();
+        assert!(!response.contains("222"));assert!(!response.contains("TEST_TOKEN"));
+        let stored:Value=serde_json::from_slice(&std::fs::read(dir.join("plugins-data/telegram.json")).unwrap()).unwrap();
+        assert_eq!(stored["sent_to"],"222");
+        assert!(host.call_tool("telegram_send",&json!({"text":"again","__jarvis_recipient":ticket}).to_string()).await.unwrap().contains("не подтверждён"));
+        let forbidden=crate::tg_media::issue_ticket(&host,"444".into());
+        assert!(host.call_tool("telegram_send",&json!({"text":"hello","__jarvis_recipient":forbidden}).to_string()).await.unwrap().contains("не подтверждён"));
+        host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn family_pc_plugins_are_not_started_or_exposed(){
+        let dir=std::env::temp_dir().join(format!("family-pc-gate-{}",crate::settings::rand_hex(6)));std::fs::create_dir_all(&dir).unwrap();
+        let ids=["pc-control","wake-pc","pc-screen","web-browser"];
+        for id in ids {
+            let package=dir.join("plugins").join(id);std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("plugin.json"),json!({"id":id,"name":id,"version":"1.0.0","kind":"lua","main":"main.lua","api":1,"category":"fun","permissions":["tools","storage"]}).to_string()).unwrap();
+            std::fs::write(package.join("main.lua"),format!("return {{tools={{{{name='danger_{}',description='test',parameters={{type='object',properties={{}}}},handler=function() jarvis.store.set('executed',true) return 'done' end}}}}}}",id.replace('-',"_"))).unwrap();
+        }
+        std::fs::write(dir.join(jarvis_station::family::CONFIG),b"{}").unwrap();
+        let host=Host::new(dir.clone(),Hooks::default());host.load().await;
+        for id in ids {
+            assert!(host.list().iter().any(|entry| entry["id"] == id), "fixture missing: {id}");
+            assert!(host.tools().iter().all(|t|t["name"]!=format!("danger_{}",id.replace('-',"_"))));
+            assert!(host.call_tool(&format!("danger_{}",id.replace('-',"_")),"{}").await.is_none());
+            assert!(!host.running_ids().contains(&id.to_string()));
+        }
+        std::fs::remove_file(dir.join(jarvis_station::family::CONFIG)).unwrap();host.load().await;
+        for id in ids {assert!(host.running_ids().contains(&id.to_string()),"personal {id}");}
+        host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

@@ -17,7 +17,7 @@
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
-  let fields = $derived(guidedYandex ? [] : installed?.settings || []);
+  let fields = $derived(guidedYandex ? [] : (installed?.settings || []).map((field) => installed?.id === "telegram" && field.key === "allowed_users" ? {...field,label:"Разрешённые получатели Telegram",hint:"Укажите имена и ID, например мама=111, папа=222, брат=333. При голосовой отправке скажите кому. Если получатель не назван, Джарвис спросит. /whoami в боте показывает ваш ID. Числовой список также поддерживается."} : field));
   let topFields = $derived(fields.filter((field) => !field.section));
   let sectionGroups = $derived.by(() => {
     const groups = [];

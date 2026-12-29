@@ -813,7 +813,8 @@ async fn stream_mp3(
         0.0
     };
     let mut first_audio = true;
-    let mut group = crate::multiroom::Lead::connected();
+    let mut mixed_input: Option<crate::multiroom::mixer::Input> = None;
+    let mut group = if crate::multiroom::mixer::enabled() { None } else { crate::multiroom::Lead::connected() };
 
     loop {
         while !eof && buf.len() < MIN_BUFFER_BYTES {
@@ -943,12 +944,22 @@ async fn stream_mp3(
                 fading = Some((0, u64::from(ms) * u64::from(TARGET_RATE) / 1000));
             }
         }
+        let mixing = crate::multiroom::mixer::enabled();
+        if mixing {
+            // The common mixer owns ALSA and the only Lead. Never play a second
+            // copy from the decoder while the same samples enter its queue.
+            group = None;
+            stdin = None;
+            drop(player_guard.take());
+        } else {
+            mixed_input = None;
+        }
         if group.as_ref().is_some_and(|g|g.stale()) {
             if let (Some(mut lead), Some(pipe))=(group.take(),stdin.as_mut()) {
                 lead.finish(pipe).await.map_err(|e|e.to_string())?;
             }
         }
-        if group.is_none() {
+        if !mixing && group.is_none() {
             group = crate::multiroom::Lead::connected();
             if group.is_some() && !first_audio {
                 /* Сбрасываем накопленный в aplay 350-мс соло-предбуфер при входе ведомой колонки в середину трека. */
@@ -959,7 +970,7 @@ async fn stream_mp3(
         out_bytes.clear();
         eq.refresh();
         for &(l, r) in &resampled {
-            let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
+            let (l, r) = if group.is_some() || mixing { (l,r) } else { eq.process(l, r) };
             let mut k = gain * fade_in_gain(written, fade_in_total);
             written += 1;
             if let Some((pos, total)) = &mut fading {
@@ -972,6 +983,17 @@ async fn stream_mp3(
             out_bytes.extend_from_slice(&rs.to_le_bytes());
         }
 
+        let mixed = if mixing {
+            if mixed_input.is_none() { mixed_input = crate::multiroom::mixer::Input::music()?; }
+            if let Some(input) = &mixed_input { input.write(&out_bytes).await? } else { false }
+        } else { false };
+        if !mixed {
+        // A mode change while writing may return this block to the old route.
+        if mixing {
+            mixed_input = None;
+            group = crate::multiroom::Lead::connected();
+            if group.is_none() { eq.process_s16le(&mut out_bytes); }
+        }
         // Follow a newly connected headset without restarting the track.
         let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         if route != device {
@@ -1020,6 +1042,7 @@ async fn stream_mp3(
         }
         next_write = next_write.max(Instant::now())
             + Duration::from_secs_f64(out_bytes.len() as f64 / BYTES_PER_SEC);
+        }
         let est_dur = if known_dur > 0.0 {
             known_dur
         } else {
@@ -1035,6 +1058,7 @@ async fn stream_mp3(
     if let (Some(lead),Some(pipe))=(group.as_mut(),stdin.as_mut()) {
         lead.finish(pipe).await.map_err(|e|e.to_string())?;
     }
+    if let Some(input) = mixed_input { input.finish().await; }
     drop(stdin);
     if let Some(mut guard) = player_guard {
         guard.finish().await;

@@ -42,6 +42,8 @@ pub struct BackupManifest {
     pub arch: String,
     pub files: Vec<BackupFile>,
     pub plugins: Vec<BackupPlugin>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub migration: bool,
 }
 
 pub fn is_valid_plugin_id(id: &str) -> bool {
@@ -82,7 +84,9 @@ pub fn allowed_backup_path(rel: &str) -> bool {
         return true;
     }
     if let Some(rest) = rel.strip_prefix("profile-memory/") {
-        return rest.strip_suffix(".json").or_else(|| rest.strip_suffix("-archive.jsonl"))
+        return rest
+            .strip_suffix(".json")
+            .or_else(|| rest.strip_suffix("-archive.jsonl"))
             .is_some_and(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()));
     }
     if let Some(rest) = rel.strip_prefix("plugins-data/") {
@@ -114,11 +118,42 @@ pub fn allowed_backup_path(rel: &str) -> bool {
     false
 }
 
+pub fn allowed_backup_path_mode(rel: &str, migration: bool) -> bool {
+    allowed_backup_path(rel)
+        || (migration
+            && clean_rel(rel)
+            && !has_temp_segment(rel)
+            && (matches!(rel, "voiceprints.json" | "speaker-volume")
+                || ["voice-samples/", "wake-replies/"].iter().any(|prefix| {
+                    rel.strip_prefix(prefix)
+                        .is_some_and(|rest| !rest.is_empty())
+                })))
+}
+
+pub fn validate_cross_migration(
+    m: &BackupManifest,
+    target_model: &str,
+    target_arch: &str,
+) -> Result<(), String> {
+    if !m.migration
+        || m.model != "midi"
+        || target_model != "mini3pro"
+        || m.arch != "arm64"
+        || target_arch != "arm64"
+    {
+        return Err("Миграция поддерживается только с Миди arm64 на Мини 3 Про arm64".into());
+    }
+    Ok(())
+}
+
 pub fn is_secret_path(rel: &str) -> bool {
     matches!(rel, "settings.json" | "plugins.json" | RESTORE_PLUGINS_FILE)
         || rel.starts_with("profile-memory/")
         || rel.starts_with("plugins-data/")
         || rel.ends_with("/data.json")
+        || matches!(rel, "voiceprints.json" | "speaker-volume")
+        || rel.starts_with("voice-samples/")
+        || rel.starts_with("wake-replies/")
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -128,6 +163,13 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 pub fn validate_manifest(m: &BackupManifest) -> Result<(), String> {
+    validate_manifest_mode(m, false)
+}
+
+pub fn validate_manifest_mode(m: &BackupManifest, migration: bool) -> Result<(), String> {
+    if m.migration != migration {
+        return Err("Для этого архива нужен соответствующий режим миграции".into());
+    }
     if m.format != FORMAT {
         return Err("Этот файл не является бэкапом YaJarvis".into());
     }
@@ -146,7 +188,7 @@ pub fn validate_manifest(m: &BackupManifest) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
     for f in &m.files {
-        if !allowed_backup_path(&f.path) {
+        if !allowed_backup_path_mode(&f.path, migration) {
             return Err(format!("Недопустимый путь в бэкапе: {}", f.path));
         }
         if !seen.insert(f.path.as_str()) {
@@ -177,7 +219,9 @@ pub fn migrate_settings_json(
     _from_app_version: &str,
 ) -> Result<Vec<u8>, String> {
     if from_schema == 0 || from_schema > SCHEMA_VERSION {
-        return Err(format!("Неподдерживаемая версия схемы бэкапа v{from_schema}"));
+        return Err(format!(
+            "Неподдерживаемая версия схемы бэкапа v{from_schema}"
+        ));
     }
     let value: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|_| "Файл settings.json в бэкапе повреждён".to_string())?;
@@ -186,7 +230,13 @@ pub fn migrate_settings_json(
     };
     let mut normalized = obj.clone();
     // Schema 1 normalizes null lists only if present; core Store::open handles full field migration.
-    for key in ["profiles", "prompts", "eleven_keys", "gemini_keys", "live_voices"] {
+    for key in [
+        "profiles",
+        "prompts",
+        "eleven_keys",
+        "gemini_keys",
+        "live_voices",
+    ] {
         if normalized.get(key).is_some_and(serde_json::Value::is_null) {
             normalized.remove(key);
         }
@@ -230,6 +280,20 @@ pub fn verify_and_prepare_file(
                 .map_err(|_| "Файл chatgpt-chat.json в бэкапе повреждён".to_string())?;
             Ok(raw_file.to_vec())
         }
+        "voiceprints.json" if manifest.migration => {
+            serde_json::from_slice::<Vec<serde_json::Value>>(raw_file)
+                .map_err(|_| "Некорректные голосовые отпечатки".to_string())?;
+            Ok(raw_file.to_vec())
+        }
+        "speaker-volume" if manifest.migration => {
+            let level = std::str::from_utf8(raw_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            if !level.is_some_and(|v| (0..=10).contains(&v)) {
+                return Err("Некорректная сохранённая громкость".into());
+            }
+            Ok(raw_file.to_vec())
+        }
         _ => Ok(raw_file.to_vec()),
     }
 }
@@ -254,6 +318,41 @@ pub fn pending_rust_plugins(manifest: &BackupManifest) -> Vec<BackupPlugin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_paths_require_explicit_mode_and_keep_traversal_out() {
+        for path in [
+            "voiceprints.json",
+            "voice-samples/cache.pcm",
+            "wake-replies/recording.wav",
+            "speaker-volume",
+        ] {
+            assert!(!allowed_backup_path(path));
+            assert!(allowed_backup_path_mode(path, true));
+            assert!(is_secret_path(path));
+        }
+        for path in [
+            "wake-replies/../settings.json",
+            "voice-samples/link/../../secret",
+            "/voiceprints.json",
+            "speaker-home.json",
+            "speaker-group.json",
+            "seed.json",
+        ] {
+            assert!(!allowed_backup_path_mode(path, true));
+        }
+        let mut manifest = BackupManifest {
+            migration: true,
+            model: "midi".into(),
+            arch: "arm64".into(),
+            ..Default::default()
+        };
+        assert!(validate_cross_migration(&manifest, "mini3pro", "arm64").is_ok());
+        assert!(validate_cross_migration(&manifest, "midi", "arm64").is_err());
+        assert!(validate_cross_migration(&manifest, "mini3pro", "arm").is_err());
+        manifest.model = "mini3pro".into();
+        assert!(validate_cross_migration(&manifest, "mini3pro", "arm64").is_err());
+    }
 
     #[test]
     fn allowlist_accepts_user_state_and_rejects_binaries_and_traversal() {
@@ -303,6 +402,7 @@ mod tests {
     fn validates_manifest_and_rejects_future_schemas() {
         let valid_hash = "a".repeat(64);
         let mut m = BackupManifest {
+            migration: false,
             format: FORMAT.into(),
             schema_version: SCHEMA_VERSION,
             app_version: "0.10.15".into(),

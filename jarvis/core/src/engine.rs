@@ -6832,9 +6832,21 @@ mod tests {
             ((i as f32 * std::f32::consts::TAU * 180.0 / 16_000.0).sin() * 180.0) as i16
         }).collect();
         assert!(!super::loud(&quiet_speech));
-        for _ in 0..500 {
+        // Ten seconds of phrases with pauses, then the same uninterrupted tone.
+        // Four seconds without a pause is the detector's sustained-noise threshold.
+        for _ in 0..5 {
+            for _ in 0..100 {
+                assert!(detector.observe(&quiet_speech, true, 0));
+            }
+            assert!(!detector.observe(&background, true, 0));
+        }
+        for _ in 0..200 {
             assert!(detector.observe(&quiet_speech, true, 0));
         }
+        for _ in 0..300 {
+            detector.observe(&quiet_speech, true, 0);
+        }
+        assert!(!detector.observe(&quiet_speech, true, 0));
         assert!(!detector.observe(&background, true, 0));
     }
 
@@ -8220,40 +8232,22 @@ mod tests {
     }
 
     #[test]
-    fn handoff_classic_uses_250ms_preroll() {
-        let dir = std::env::temp_dir().join(format!("jarvis-classic-handoff-{}", crate::settings::rand_hex(6)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let journal = std::sync::Arc::new(super::Journal::default());
-        struct CapSess(super::super::session::Dialog, std::sync::Mutex<Vec<Vec<i16>>>);
-        impl super::Session for CapSess {
-            fn feed(&self, pcm: &[i16]) { self.1.lock().unwrap().push(pcm.to_vec()); }
-            fn take_audio(&self) -> Option<std::sync::mpsc::Receiver<Vec<i16>>> { None }
-            fn rate(&self) -> usize { 16_000 }
-            fn ready(&self, _: std::time::Duration) -> Result<(), String> { Ok(()) }
-            fn say(&self, _: &str) -> Result<(), String> { Ok(()) }
-            fn close(&self) {}
-            fn dialog(&self) -> &super::super::session::Dialog { &self.0 }
-        }
-        let s = std::sync::Arc::new(CapSess(super::super::session::Dialog::new(journal, "классический", "m"), std::sync::Mutex::default()));
-        let sess: std::sync::Arc<dyn super::Session> = s.clone();
-        let mut st = super::St::default();
-        st.holding = true;
-        st.hold = vec![7i16; 320];
-        let preroll = vec![3i16; super::RATE * 3];
-        let (play_reply, stats) = super::handoff_initial_audio(
-            &mut st,
-            "classic",
-            &preroll,
-            std::time::Instant::now(),
-            0,
-            false,
-            &sess,
-        );
-        assert!(!play_reply);
-        assert_eq!(stats.preroll_fed_samples, super::RATE / 4);
-        assert_eq!(stats.hold_samples, 320);
-        assert_eq!(s.1.lock().unwrap()[0].len(), super::RATE / 4 + 320);
-        let _ = std::fs::remove_dir_all(dir);
+    fn classic_drops_wake_audio_even_with_cleaned_preroll() {
+        let now = std::time::Instant::now();
+        let spy = SpySession::new(now);
+        let sess: std::sync::Arc<dyn super::Session> = spy.clone();
+        let mut st = super::St {
+            holding: true,
+            hold: vec![7; 320],
+            preroll_clean: vec![2; super::RATE * 3],
+            ..Default::default()
+        };
+        let preroll = vec![3; super::RATE * 3];
+        let (reply, stats) = super::handoff_initial_audio(&mut st, "classic", &preroll, now, 0, false, &sess);
+        assert!(!reply);
+        assert_eq!(stats.dropped_preroll_samples, preroll.len());
+        assert_eq!(stats.preroll_fed_samples, 0);
+        assert_eq!(spy.all_samples(), vec![7; 320]);
     }
 
     #[cfg(feature = "lua")]

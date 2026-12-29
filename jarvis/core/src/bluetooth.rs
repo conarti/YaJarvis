@@ -413,6 +413,7 @@ pub fn bluealsa_args(kind: BlueAlsaKind, mode: &str, quality: &str, with_mic: bo
 }
 
 pub fn sync_settings(s: &Settings) {
+    media::set_volume_linked(s.bt_volume_linked);
     let kind = detect_bluealsa_kind();
     let mut rt = RUNTIME.write().unwrap();
     let quality = if s.bt_codec_quality.is_empty() { "auto" } else { &s.bt_codec_quality };

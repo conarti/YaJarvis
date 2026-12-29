@@ -23,6 +23,49 @@ CLOCK_BAK=$D/clock_display_settings.dat.bak
 mounted() { grep -q " $1 " /proc/mounts; }
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 
+# Access is optional and independent of core restarts. Never trust a bare PID file.
+access_owned() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    kill -0 "$1" 2>/dev/null || return 1
+    tr '\0' '\n' < "${JARVIS_PROC_DIR:-/proc}/$1/cmdline" 2>/dev/null |
+        awk -v script="$D/neon-access/tunnel.sh" '
+            NR == 1 { shell = ($0 == "/bin/sh") }
+            NR == 2 { owned = ($0 == script) }
+            NR > 2 { extra = 1 }
+            END { exit !(shell && owned && !extra) }'
+}
+
+start_access() (
+    [ -x "$D/neon-access/tunnel.sh" ] || exit 0
+    [ ! -f "$D/disabled" ] || exit 0
+    mkdir -p "$RUN" || exit 0
+    # Concurrent starts are harmless, and a failed optional service never blocks Jarvis.
+    mkdir "$RUN/neon-access-start.lock" 2>/dev/null || exit 0
+    trap 'rmdir "$RUN/neon-access-start.lock" 2>/dev/null || true' EXIT
+    access_pid=$(cat "$RUN/neon-access.pid" 2>/dev/null)
+    access_owned "$access_pid" && exit 0
+    rm -f "$RUN/neon-access.pid"
+    NEON_ACCESS_DIR="$D/neon-access" NEON_PORT_FILE="$RUN/port" \
+    NEON_PID_FILE="$PID" NEON_READY_FILE="$RUN/rust.ready" \
+    NEON_LOCK_DIR="$RUN/neon-access.lock" \
+    start-stop-daemon -S -b -m -p "$RUN/neon-access.pid" -x /bin/sh -- \
+        "$D/neon-access/tunnel.sh" >>"$RUN/neon-access.log" 2>&1 || true
+)
+
+stop_access() {
+    access_pid=$(cat "$RUN/neon-access.pid" 2>/dev/null)
+    if access_owned "$access_pid"; then
+        kill "$access_pid" 2>/dev/null || true
+        access_wait=0
+        while access_owned "$access_pid" && [ "$access_wait" -lt 20 ]; do
+            sleep 0.1
+            access_wait=$((access_wait + 1))
+        done
+        access_owned "$access_pid" && return 1
+    fi
+    rm -f "$RUN/neon-access.pid"
+}
+
 no_alice_on() {
     echo 1 > /proc/sys/vm/overcommit_memory 2>/dev/null || true
     [ -x /system/vendor/quasar/activate_adb.sh ] && /system/vendor/quasar/activate_adb.sh check || true
@@ -209,6 +252,7 @@ loop() {
 
 start() {
     mkdir -p "$RUN"
+    start_access
     [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
@@ -308,6 +352,7 @@ boot)
 start) start ;;
 loop) loop ;;
 stop)
+    stop_access
     stop
     # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
     [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
@@ -357,6 +402,7 @@ ensure-vqe)
     ensure_vqe "$2"
     ;;
 uninstall)
+    stop_access || { echo "Не удалось остановить туннель, удаление отменено" >&2; exit 1; }
     stop
     [ -f "$CLOCK_BAK" ] && mv "$CLOCK_BAK" "$CLOCK_DAT" 2>/dev/null
     touch "$D/disabled"

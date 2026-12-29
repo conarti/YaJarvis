@@ -10,6 +10,7 @@ use std::{
 };
 
 mod vacuum;
+pub(crate) mod settings;
 
 pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
     name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
@@ -57,7 +58,9 @@ pub struct VoiceSessionContext {
     pub speaker: Option<crate::bio::SpeakerSlot>,
 }
 
+struct PendingTelegram {name:String,args:Value,expires:std::time::Instant,turn:i64}
 pub struct VoiceSessionGuard {
+    telegram_pending:Arc<Mutex<Option<PendingTelegram>>>,
     slot: Arc<Mutex<Option<VoiceSessionContext>>>,
     denied: Arc<Mutex<Option<(i64, String)>>>,
 }
@@ -66,6 +69,7 @@ impl Drop for VoiceSessionGuard {
     fn drop(&mut self) {
         *self.slot.lock().unwrap() = None;
         *self.denied.lock().unwrap() = None;
+        *self.telegram_pending.lock().unwrap()=None;
     }
 }
 
@@ -92,6 +96,7 @@ pub struct Tools {
     /// Общий пул ключей/лимитов Gemini (устанавливается при создании Engine).
     pub gemini_pool: Arc<std::sync::OnceLock<Arc<crate::gemini_pool::GeminiPool>>>,
     session_ctx: Arc<Mutex<Option<VoiceSessionContext>>>,
+    telegram_pending:Arc<Mutex<Option<PendingTelegram>>>,
     last_stop_denied: Arc<Mutex<Option<(i64, String)>>>,
 }
 
@@ -364,14 +369,17 @@ impl Tools {
             set_default_alarm_music: None,
             gemini_pool: Arc::default(),
             session_ctx: Arc::default(),
+            telegram_pending:Arc::default(),
             last_stop_denied: Arc::default(),
         }
     }
 
     pub fn enter_voice_session(&self, ctx: VoiceSessionContext) -> VoiceSessionGuard {
+        *self.telegram_pending.lock().unwrap()=None;
         *self.last_stop_denied.lock().unwrap() = None;
         *self.session_ctx.lock().unwrap() = Some(ctx);
         VoiceSessionGuard {
+            telegram_pending:self.telegram_pending.clone(),
             slot: self.session_ctx.clone(),
             denied: self.last_stop_denied.clone(),
         }
@@ -460,7 +468,9 @@ impl Tools {
     }
 
     pub async fn prepare_except(&self, skip_plugin: Option<&str>) -> (String, Vec<Value>) {
-        let context = self.context().await;
+        let mut context = self.context().await;
+        let recipients=crate::tg_media::recipients(&self.host);
+        if recipients.ids.len()>1 {context.push_str(&format!("\nПолучатели Telegram по именам: {}. Если имя не названо, спроси «Кому отправить?». Последний чат не выбирай.",recipients.names().join(", ")));}
         let definitions = self.definitions_except(skip_plugin).await;
         (context, definitions)
     }
@@ -816,7 +826,7 @@ impl Tools {
     }
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
-        let mut defs = vec![def("set_speaker_volume"), def("set_voice_volume")];
+        let mut defs = vec![def("set_speaker_volume"), def("set_voice_volume"), def("speaker_settings")];
         if crate::hardware::has_battery() {
             defs.push(def("get_battery_status"));
         }
@@ -994,7 +1004,8 @@ impl Tools {
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
-        defs
+        if crate::updates::stable::enabled(&self.host.data_dir){defs.retain(|d|!family_sensitive_tool(d["name"].as_str().unwrap_or("")));}
+        defs.into_iter().map(crate::tg_media::safe_definition).collect()
     }
 
     /// Realtime models can call a tool before the destination at the end of
@@ -1040,21 +1051,63 @@ impl Tools {
         if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
             return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
         }
-        if name.ends_with("telegram_send") && crate::multiroom::house::linked()
+        if name.ends_with("telegram_send") && crate::multiroom::house::linked() && self.telegram_pending.lock().unwrap().is_none()
             && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c|{
                 let turn=(c.user_turn)();
                 !turn.user_finalized || !crate::multiroom::house::explicit_messenger(&turn.text)
             }) {
             return "Для отправки в Telegram нужно прямо назвать Telegram. Сообщение не отправлено.".into();
         }
-        let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        let mut a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        if crate::updates::stable::enabled(&self.host.data_dir) && family_sensitive_tool(name){return "Управление компьютером и браузером отключено на семейной колонке.".into();}
+        let origin=crate::tg_media::ORIGIN_CHAT.try_with(Clone::clone).ok().flatten();
+        let has_origin=origin.is_some();
+        let voice=self.session_ctx.lock().unwrap().clone();
+        let turn=voice.as_ref().map(|c|(c.user_turn)());
+        let text=if origin.is_some(){ASKED.try_with(String::clone).unwrap_or_default()}else{turn.as_ref().map(|t|t.text.clone()).or_else(||ASKED.try_with(String::clone).ok()).unwrap_or_default()};
+        let cancelled=telegram_cancelled(&text);
+        if cancelled || !crate::tg_media::messaging_tool(name){*self.telegram_pending.lock().unwrap()=None;}
+        if crate::tg_media::messaging_tool(name){
+            if cancelled{return "Отправка отменена.".into();}
+            if !has_origin && turn.as_ref().is_some_and(|t|!t.user_finalized && !t.turn_complete && t.since_last_user_chunk<Duration::from_millis(750)){return "Дождись окончания фразы перед отправкой.".into();}
+            if a.get("chat_id").is_some(){return "Укажите получателя по имени. Числовые адреса не принимаются.".into();}
+            if let Some(obj)=a.as_object_mut(){obj.remove("__jarvis_recipient");}
+            let recipients=crate::tg_media::recipients(&self.host);
+            let selected=if let Some(chat)=origin.filter(|id|recipients.ids.is_empty()||recipients.ids.contains(id)) {Ok(chat)} else {
+                match recipients.resolve(&text,a["recipient"].as_str()) {
+                    Err(crate::tg_media::recipients::ChoiceError::Missing) if recipients.ids.is_empty()=>crate::tg_media::origin_chat(&self.host).ok_or(crate::tg_media::recipients::ChoiceError::Missing),
+                    result=>result,
+                }
+            };
+            let mut pending=self.telegram_pending.lock().unwrap();
+            if pending.as_ref().is_some_and(|p|p.expires<=std::time::Instant::now()){*pending=None;}
+            match selected {
+                Ok(chat)=>{
+                    if !has_origin && pending.is_none() && recipients.followup_only(&text){return "Запрос отправки истёк. Повторите сообщение с именем получателя.".into();}
+                    if !has_origin {
+                        if let Some(old)=pending.take(){
+                            if old.name==name && turn.as_ref().is_some_and(|t|t.turn_id==old.turn+1){a=old.args;}
+                            else if turn.as_ref().is_some_and(|t|t.text.split_whitespace().count()<3){return "Запрос отправки истёк. Повторите сообщение с именем получателя.".into();}
+                        }
+                    }
+                    let ticket=crate::tg_media::issue_ticket(&self.host,chat);
+                    if let Some(obj)=a.as_object_mut(){obj.insert("__jarvis_recipient".into(),ticket.into());}
+                }
+                Err(_)=>{
+                    if let Some(t)=turn.as_ref(){
+                        if pending.is_none(){*pending=Some(PendingTelegram{name:name.into(),args:a.clone(),expires:std::time::Instant::now()+Duration::from_secs(60),turn:t.turn_id});}
+                    }
+                    return "Кому отправить?".into();
+                }
+            }
+        }
         if name == "get_battery_status" && crate::hardware::has_battery() {
             return tokio::task::spawn_blocking(crate::hardware::battery_status).await
                 .unwrap_or_else(|_| "Не удалось узнать заряд аккумулятора.".into());
         }
         // Просьбу с отсрочкой модель не должна выполнить сейчас другим инструментом.
         if matches!(name, "home_assistant" | "xiaomi_home" | "smart_life" | "smart_home" | "home_control"
-                | "alice_command" | "music_control" | "set_lamp" | "speaker_scenario")
+                | "alice_command" | "music_control" | "set_lamp" | "speaker_scenario" | "speaker_settings")
             && self.session_ctx.lock().unwrap().as_ref()
                 .is_some_and(|c| crate::delayed::matches(&(c.user_turn)().text, &self.store.now()))
         {
@@ -1064,6 +1117,32 @@ impl Tools {
             return match crate::delayed::get() {
                 Some(d) => d.handle_tool(&a, &self.store.now()),
                 None => "Отложенные действия недоступны.".into(),
+            };
+        }
+        if name == "speaker_settings" {
+            let key = a["setting"].as_str().unwrap_or("");
+            if a["action"] == "get" {
+                let view = settings::snapshot(&self.store);
+                return if key.is_empty() { view.to_string() } else if settings::KEYS.contains(&key) {
+                    json!({"setting":key,"value":view[key],"scope":if key == "bt_mix_enabled" { view["mix_scope"].clone() } else { json!("speaker") }}).to_string()
+                } else { "Эта настройка доступна только в панели администратора.".into() };
+            }
+            if a["action"] != "set" { return "Выберите действие get или set.".into() }
+            let value = match a["value"].as_str().map(serde_json::from_str::<Value>) {
+                Some(Ok(value)) => value,
+                Some(Err(_)) => return "Значение должно быть JSON: true, false, число или массив полос эквалайзера.".into(),
+                None => a["value"].clone(),
+            };
+            let patch = match settings::patch(key, &value) { Ok(v) => v, Err(e) => return e };
+            let store = self.store.clone();
+            return match tokio::task::spawn_blocking(move || crate::web::config::apply_settings(&store, &patch)).await {
+                Ok(Ok(())) => {
+                    if let Some(changed) = &self.on_profile_switch { changed(); }
+                    let view = settings::snapshot(&self.store);
+                    json!({"setting":key,"value":view[key],"scope":if key == "bt_mix_enabled" { view["mix_scope"].clone() } else { json!("speaker") }}).to_string()
+                },
+                Ok(Err(e)) => e,
+                Err(_) => "Не удалось применить настройку.".into(),
             };
         }
         if name == "set_speaker_volume" {
@@ -1143,10 +1222,10 @@ impl Tools {
             return tokio::task::spawn_blocking(move || crate::home::manage::tool(&home, &a)).await.unwrap_or_else(|_| "Не получилось.".into());
         }
         if name == "telegram_send_image" {
-            return crate::tg_media::send_image(&self.host, &self.store, &a).await;
+            return crate::tg_media::sanitize_result(&self.host,crate::tg_media::send_image(&self.host, &self.store, &a).await);
         }
         if name == "telegram_send_pc_capture" {
-            return crate::tg_media::send_pc_capture(&self.host, &a).await;
+            return crate::tg_media::sanitize_result(&self.host,crate::tg_media::send_pc_capture(&self.host, &a).await);
         }
         if name == "ask_gemini_agent" {
             let query = field("query");
@@ -1617,7 +1696,8 @@ impl Tools {
                 if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
                 weather_args.to_string()
             } else { args.to_owned() };
-            if let Some(res) = self.host.call_tool(name, &args).await {
+            let routed=serde_json::to_string(&a).unwrap_or_else(|_|"{}".into());
+            if let Some(res) = self.host.call_tool(name, &routed).await {
                 let (preview, _) = crate::gemini::split_tool_media(&res);
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&preview, 200));
                 if name == "get_weather" {
@@ -2539,4 +2619,37 @@ pub(crate) fn normalize_schedule_args(args: &mut Value, user_text: Option<&str>)
         return true;
     }
     false
+}
+
+fn family_sensitive_tool(name:&str)->bool {matches!(name,"inspect_pc_screen"|"quick_pc_action"|"pc_ui_action"|"web_browser"|"telegram_send_pc_capture") || ["pc-control","wake-pc","pc-screen","web-browser","pc_control_","wake_pc_","pc_screen_","web_browser_"].iter().any(|prefix|name.starts_with(prefix))}
+fn telegram_cancelled(text:&str)->bool{let s=crate::fastcmd::norm_text(text);["отмена","отмени","не отправляй","передумал","передумала"].iter().any(|w|s==*w||s.starts_with(&format!("{w} ")))}
+
+#[cfg(test)]
+mod telegram_routing_tests {
+    use super::*;
+    #[test] fn family_sensitive_names_and_aliases_are_blocked(){for name in ["inspect_pc_screen","quick_pc_action","pc_ui_action","web_browser","wake_pc_magic","pc-screen_capture","telegram_send_pc_capture"]{assert!(family_sensitive_tool(name),"{name}");}assert!(!family_sensitive_tool("telegram_send"));}
+    #[test] fn cancellation_phrases_are_explicit(){assert!(telegram_cancelled("не отправляй"));assert!(telegram_cancelled("отмени сообщение"));assert!(!telegram_cancelled("отправь папе список"));}
+    #[cfg(feature="lua")]
+    #[tokio::test]
+    async fn pending_recipient_preserves_message_and_origin_chat_is_authoritative(){
+        let dir=std::env::temp_dir().join(format!("tools-tg-{}",crate::settings::rand_hex(6)));let package=dir.join("plugins/telegram");std::fs::create_dir_all(&package).unwrap();
+        let manifest:Value=serde_json::from_str(include_str!("plugins/testdata/telegram/plugin.json")).unwrap();std::fs::write(package.join("plugin.json"),serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(package.join("main.lua"),r#"return {tools={{name="telegram_send",description="test",parameters={type="object",properties={text={type="string"}}},handler=function(a) jarvis.store.set("sent_to",a.chat_id) jarvis.store.set("sent_text",a.text) return "sent" end}}}"#).unwrap();
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());host.load().await;host.set_settings("telegram",json!({"bot_token":"TEST","allowed_users":"мама=111, папа=222, брат=333"}).as_object().unwrap()).unwrap();
+        let tools=Tools::new(host.clone(),Store::open(dir.join("settings.json")).unwrap());
+        let input=Arc::new(Mutex::new((1i64,"отправь сообщение в Telegram".to_string())));let state=input.clone();
+        let ctx=VoiceSessionContext{close_after_reply:Arc::new(||{}),stop_session:Arc::new(||{}),stop_requested:Arc::new(std::sync::atomic::AtomicBool::new(false)),claim_schedule:Arc::new(|_|true),verify_stop_intent:None,wake:None,speaker:None,user_turn:Arc::new(move||{let (id,text)=state.lock().unwrap().clone();crate::session::UserTurnSnapshot{turn_id:id,text,prev_bot:String::new(),user_turns:id as usize,turn_complete:true,user_finalized:true,since_last_user_chunk:Duration::MAX,has_recent_input:true}})};
+        let guard=tools.enter_voice_session(ctx);
+        assert_eq!(tools.call("telegram_send",r#"{"text":"original"}"#).await,"Кому отправить?");
+        *input.lock().unwrap()=(2,"папе".into());assert_eq!(tools.call("telegram_send",r#"{"text":"model replacement","recipient":"папа"}"#).await,"sent");
+        let read=||serde_json::from_slice::<Value>(&std::fs::read(dir.join("plugins-data/telegram.json")).unwrap()).unwrap();assert_eq!(read()["sent_to"],"222");assert_eq!(read()["sent_text"],"original");
+        let reply=crate::tg_media::ORIGIN_CHAT.scope(Some("333".into()),ASKED.scope("мама уже дома".into(),tools.call("telegram_send",r#"{"text":"reply","recipient":"мама"}"#))).await;
+        assert_eq!(reply,"sent");assert_eq!(read()["sent_to"],"333");
+        *input.lock().unwrap()=(3,"отправь сообщение в Telegram".into());assert_eq!(tools.call("telegram_send",r#"{"text":"cancel me"}"#).await,"Кому отправить?");
+        *input.lock().unwrap()=(4,"не отправляй".into());assert!(tools.call("telegram_send",r#"{"text":"cancel me"}"#).await.contains("отменена"));assert!(tools.telegram_pending.lock().unwrap().is_none());
+        drop(guard);assert!(tools.telegram_pending.lock().unwrap().is_none());
+        assert!(tools.call("telegram_send",r#"{"text":"no","chat_id":"444"}"#).await.contains("по имени"));
+        host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }
