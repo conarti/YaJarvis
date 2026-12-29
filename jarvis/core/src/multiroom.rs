@@ -136,6 +136,7 @@ impl Output {
 struct Group {
     cfg: Config,
     delay: AtomicI64,
+    stream_seq: AtomicU64,
     // Preserve the authenticated stream while switching stereo sides.
     output: Mutex<Output>,
     partners: Mutex<Vec<String>>,
@@ -150,6 +151,7 @@ struct Group {
 }
 #[derive(Clone)]
 struct Frame {
+    seq: u64,
     side: Side,
     at: i64,
     bytes: Arc<[u8]>,
@@ -203,6 +205,7 @@ fn install(app: &App, cfg: Option<Config>, save: bool) -> io::Result<()> {
     if let Some(cfg) = cfg {
         let g = Arc::new(Group {
             delay: AtomicI64::new(cfg.delay.clamp(MIN_DELAY_MS, MAX_DELAY_MS)),
+            stream_seq: AtomicU64::new(0),
             output: Mutex::new(Output::from_config(&cfg)),
             partners: Mutex::new(cfg.all_partners()),
             sticky: AtomicBool::new(cfg.sticky),
@@ -483,6 +486,7 @@ async fn serve(g: &Arc<Group>) -> io::Result<()> {
             let mut rx = group.tx.subscribe();
             let mut probe_buf = [0u8; 8];
             let mut probe_len = 0usize;
+            let mut client_seq = 0u64;
             group.peers.fetch_add(1, AcqRel);
             loop {
                 let mut data = Vec::new();
@@ -506,6 +510,15 @@ async fn serve(g: &Arc<Group>) -> io::Result<()> {
                     frame = timeout(Duration::from_secs(1), rx.recv()) => {
                         match frame {
                             Ok(Ok(f)) => {
+                                if client_seq != 0 && f.seq != client_seq
+                                    && !matches!(
+                                        timeout(Duration::from_secs(2), cipher.send(&mut wr, vec![0u8])).await,
+                                        Ok(Ok(()))
+                                    )
+                                {
+                                    break;
+                                }
+                                client_seq = f.seq;
                                 data.extend_from_slice(&f.at.to_be_bytes());
                                 data.push(match f.side {
                                     Side::Left => 1,
@@ -520,7 +533,9 @@ async fn serve(g: &Arc<Group>) -> io::Result<()> {
                                 continue;
                             }
                             Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                            Err(_) => {}
+                            Err(_) => {
+                                client_seq = 0;
+                            }
                         }
                     }
                 }
@@ -571,7 +586,7 @@ impl LateFrames {
     fn reset(&mut self) { self.0 = None; }
 }
 
-/* Мини 3 без chronyd уходит относительно ведущей колонки на ~50 мс/ч, поэтому подтягиваем offset по минимальному RTT. */
+/* Мини 3 без chronyd уходит относительно ведущей колонки на ~50 мс/ч, поэтому подтягиваем offset по чистым замерам RTT <= 30 мс. */
 struct ClockSync {
     offset: i64,
     samples: std::collections::VecDeque<(i64, i64)>,
@@ -583,10 +598,10 @@ impl ClockSync {
             samples: std::collections::VecDeque::with_capacity(8),
         }
     }
-    fn observe(&mut self, t0: i64, lead_at: i64, t1: i64, playing: bool) -> bool {
+    fn observe(&mut self, t0: i64, lead_at: i64, t1: i64, playing: bool) {
         let rtt = t1.saturating_sub(t0);
-        if !(0..=250_000).contains(&rtt) {
-            return false;
+        if !(0..=30_000).contains(&rtt) {
+            return;
         }
         let sample = t0 + rtt / 2 - lead_at;
         if self.samples.len() >= 8 {
@@ -594,18 +609,13 @@ impl ClockSync {
         }
         self.samples.push_back((rtt, sample));
         let Some(&(_, target)) = self.samples.iter().min_by_key(|(r, _)| *r) else {
-            return false;
+            return;
         };
         let err = target.saturating_sub(self.offset);
         if !playing {
             self.offset = target;
-            false
-        } else if err.abs() > 45_000 {
-            self.offset = target;
-            true
         } else {
-            self.offset = self.offset.saturating_add(err.clamp(-600, 600));
-            false
+            self.offset = self.offset.saturating_add(err.clamp(-250, 250));
         }
     }
 }
@@ -617,16 +627,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn shrink_pipe_buffer(stdin: &tokio::process::ChildStdin) {
-    use std::os::fd::AsRawFd;
-    unsafe {
-        let _ = libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 16384);
-    }
+enum FollowerMsg {
+    Idle,
+    ResetStream,
+    Audio {
+        lead_at: i64,
+        side: Side,
+        pcm: Vec<u8>,
+    },
 }
-
-#[cfg(not(target_os = "linux"))]
-fn shrink_pipe_buffer(_stdin: &tokio::process::ChildStdin) {}
 
 async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
     let mut s = timeout(Duration::from_secs(4), TcpStream::connect((host, PORT))).await??;
@@ -646,7 +655,77 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             }
         }
     }));
-    let mut clock = ClockSync::new(initial_offset);
+    let clock_offset = Arc::new(AtomicI64::new(initial_offset));
+    let playing_flag = Arc::new(AtomicBool::new(false));
+    let reader_err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<FollowerMsg>(64);
+    /* Вычитываем TCP-сокет сразу без ожидания playout-таймера, чтобы в Recv-Q не копился буфер и не искажал RTT часов. */
+    let _reader = {
+        let clock_offset = clock_offset.clone();
+        let playing_flag = playing_flag.clone();
+        let reader_err = reader_err.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let mut clock = ClockSync::new(initial_offset);
+            loop {
+                let pkt = match timeout(Duration::from_secs(4), cipher.read(&mut rd)).await {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(e)) => {
+                        *reader_err.lock().unwrap() = Some(e);
+                        break;
+                    }
+                    Err(_) => {
+                        *reader_err.lock().unwrap() =
+                            Some(io::Error::new(io::ErrorKind::TimedOut, "audio network"));
+                        break;
+                    }
+                };
+                if pkt.is_empty() {
+                    if pkt_tx.send(FollowerMsg::Idle).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if pkt.len() == 1 {
+                    if pkt_tx.send(FollowerMsg::ResetStream).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if pkt.len() == 16 {
+                    let t0 = i64::from_be_bytes(pkt[..8].try_into().unwrap());
+                    let lead_at = i64::from_be_bytes(pkt[8..16].try_into().unwrap());
+                    clock.observe(t0, lead_at, us(), playing_flag.load(Acquire));
+                    clock_offset.store(clock.offset, Release);
+                    continue;
+                }
+                if pkt.len() <= 9 || (pkt.len() - 9) % 4 != 0 {
+                    *reader_err.lock().unwrap() = Some(invalid());
+                    break;
+                }
+                let lead_at = i64::from_be_bytes(pkt[..8].try_into().unwrap());
+                let side = match pkt[8] {
+                    0 => Side::Both,
+                    1 => Side::Left,
+                    2 => Side::Right,
+                    _ => {
+                        *reader_err.lock().unwrap() = Some(invalid());
+                        break;
+                    }
+                };
+                if pkt_tx
+                    .send(FollowerMsg::Audio {
+                        lead_at,
+                        side,
+                        pcm: pkt[9..].to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }))
+    };
     g.peers.store(1, Release);
     log::info!("Колонки: музыкальный канал подключён");
     // Close ALSA via SIGINT like the local player. SIGKILL can leave dmix
@@ -655,59 +734,61 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
     let mut last_bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
     let mut eq = MusicEq::new();
     let mut last_at = 0;
+    let mut fresh_stream = true;
     let mut last_delay_us = g.delay_us();
     let mut late = LateFrames::default();
     let helper = mini1_helper(&g.app.upgrade().ok_or_else(invalid)?.data_dir);
     loop {
-        let pkt = timeout(Duration::from_secs(4), cipher.read(&mut rd)).await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "audio network"))??;
-        if pkt.is_empty() {
-            child = None;
-            last_at = 0;
-            late.reset();
-            g.last.store(0, Release);
-            continue;
-        }
-        if pkt.len() == 16 {
-            let t0 = i64::from_be_bytes(pkt[..8].try_into().unwrap());
-            let lead_at = i64::from_be_bytes(pkt[8..16].try_into().unwrap());
-            if clock.observe(t0, lead_at, us(), child.is_some()) {
+        let Some(msg) = pkt_rx.recv().await else {
+            return Err(reader_err
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of file")));
+        };
+        let (lead_at, side, raw_pcm) = match msg {
+            FollowerMsg::Idle => {
                 child = None;
+                playing_flag.store(false, Release);
                 last_at = 0;
+                fresh_stream = true;
+                late.reset();
+                g.last.store(0, Release);
+                continue;
             }
-            continue;
-        }
-        if pkt.len() <= 9 || (pkt.len() - 9) % 4 != 0 {
-            return Err(invalid());
-        }
-        let raw_pcm = &pkt[9..];
-        let total_frames = raw_pcm.len() / 4;
-        let dur_us = (total_frames as i64 * 1_000_000) / 48_000;
+            FollowerMsg::ResetStream => {
+                last_at = 0;
+                fresh_stream = true;
+                late.reset();
+                continue;
+            }
+            FollowerMsg::Audio { lead_at, side, pcm } => (lead_at, side, pcm),
+        };
         let cur_delay_us = g.delay_us();
         if cur_delay_us != last_delay_us {
             if cur_delay_us < last_delay_us {
                 child = None;
+                playing_flag.store(false, Release);
             }
             last_at = 0;
+            fresh_stream = true;
             last_delay_us = cur_delay_us;
         }
-        let at = i64::from_be_bytes(pkt[..8].try_into().unwrap())
-            .saturating_add(clock.offset)
+        let dur_us = ((raw_pcm.len() / 4) as i64 * 1_000_000) / 48_000;
+        let at = lead_at
+            .saturating_add(clock_offset.load(Acquire))
             .saturating_add(cur_delay_us);
-        let side = match pkt[8] {
-            0 => Side::Both,
-            1 => Side::Left,
-            2 => Side::Right,
-            _ => return Err(invalid()),
-        };
         let now_pre = us();
-        if at + dur_us <= now_pre {
-            /* Пакет целиком в прошлом: не пишем его в pipe aplay, чтобы не сдвигать следующие вовремя пришедшие кадры. */
-            if at < now_pre - 80_000 && late.expired(now_pre) {
+        if at < now_pre - 80_000 {
+            if late.expired(now_pre) {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "audio clock"));
             }
             continue;
         }
+        if fresh_stream && at + dur_us <= now_pre {
+            continue;
+        }
+        fresh_stream = false;
         late.reset();
         if at <= last_at { continue; }
         if at > now_pre + 1_000_000 {
@@ -725,15 +806,14 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             || e.player.playing()
         {
             child = None;
+            playing_flag.store(false, Release);
             continue;
         }
         let cur_bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         if cur_bt_pcm != last_bt_pcm {
             child = None;
+            playing_flag.store(false, Release);
             last_bt_pcm = cur_bt_pcm;
-        }
-        if last_at > 0 && at - last_at > 450_000 {
-            child = None;
         }
         // A short gap (next track or Wi-Fi jitter) can reuse the open output.
         // An idle heartbeat, alarm or explicit disconnect closes it above.
@@ -744,28 +824,16 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()?;
-            if let Some(stdin) = process.stdin.as_ref() {
-                shrink_pipe_buffer(stdin);
-            }
             child = Some(Aplay(Some(process)));
+            playing_flag.store(true, Release);
         }
         if last_at == 0 || at - last_at > 150_000 {
             eq = MusicEq::new();
         }
         last_at = at;
         let mono = helper.is_some() && last_bt_pcm.is_none();
+        let pcm = convert(&raw_pcm, side, &mut eq, mono);
         wait_until(at).await;
-        let late_us = us().saturating_sub(at);
-        let slice = if late_us > 10_000 {
-            let skip_frames = ((late_us * 48_000) / 1_000_000) as usize;
-            if skip_frames >= total_frames {
-                continue;
-            }
-            &raw_pcm[skip_frames * 4..]
-        } else {
-            raw_pcm
-        };
-        let pcm = convert(slice, side, &mut eq, mono);
         if !mono && last_bt_pcm.is_none() {
             crate::audio::send_vqe_ref_stereo_48k(&pcm);
         }
@@ -781,6 +849,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             log::warn!("Колонки: перезапускаю аудиовыход ({})",
                 if result.is_err() { "тайм-аут ALSA" } else { "канал закрыт" });
             child = None;
+            playing_flag.store(false, Release);
             g.last.store(0, Release);
             last_at = 0;
             late.reset();
@@ -798,6 +867,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
 /// introduced while there is a connected peer, including mid-track joins.
 pub struct Lead {
     group: Arc<Group>,
+    seq: u64,
     buf: i64,
     live: bool,
     next: i64,
@@ -909,8 +979,10 @@ impl Lead {
             return None;
         }
         let buf = buf_us.clamp(60_000, 500_000);
+        let seq = group.stream_seq.fetch_add(1, AcqRel) + 1;
         Some(Self {
             group,
+            seq,
             buf,
             live,
             next: us() + buf,
@@ -919,7 +991,7 @@ impl Lead {
     }
     pub async fn push(
         &mut self,
-        mut bytes: &[u8],
+        bytes: &[u8],
         eq: &mut MusicEq,
         mono: bool,
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -928,17 +1000,10 @@ impl Lead {
         let buf = self.buf;
         let margin = (buf / 3).min(60_000);
         let now = us();
-        if self.live && self.next > now + buf + margin {
-            /* Источник Bluetooth идёт чуть быстрее локальных часов: подрезаем избыток, чтобы не раздувать pipe arecord. */
-            let excess_us = self.next - (now + buf);
-            let skip_frames = ((excess_us * 48_000) / 1_000_000) as usize;
-            let total_frames = bytes.len() / 4;
-            if skip_frames >= total_frames {
-                self.next = now + buf;
-                return Ok(());
-            }
-            bytes = &bytes[skip_frames * 4..];
+        if self.live && self.next > now + buf + 200_000 {
+            /* Сбрасываем один целый период только при накоплении > 200 мс дрейфа за долгую сессию, не разрезая волну на джиттере. */
             self.next = now + buf;
+            return Ok(());
         }
         let at = self.next.max(now + buf - margin);
         self.next = at + (bytes.len() as i64 * 1_000_000) / 192000;
@@ -947,10 +1012,14 @@ impl Lead {
         let local_side = output.side();
         let delay_us = g.delay_us();
         let remote_at = if delay_us < 0 { at.saturating_sub(delay_us) } else { at };
-        let sent = output != Output::Local && current().is_some_and(|x| Arc::ptr_eq(g, &x))
+        let is_current_stream = g.stream_seq.load(Acquire) == self.seq;
+        let sent = is_current_stream
+            && output != Output::Local
+            && current().is_some_and(|x| Arc::ptr_eq(g, &x))
             && g.can_share()
             && g.tx
                 .send(Frame {
+                    seq: self.seq,
                     side: local_side.other(),
                     at: remote_at,
                     bytes: Arc::from(bytes),
@@ -1174,6 +1243,7 @@ mod tests {
                 partners: Vec::new(), sticky: false, sync_volume: false,
             },
             delay: AtomicI64::new(0),
+            stream_seq: AtomicU64::new(1),
             output: Mutex::new(Output::Shared(Side::Both)),
             partners: Mutex::new(vec!["listener".into()]),
             sticky: AtomicBool::new(false),
@@ -1185,7 +1255,7 @@ mod tests {
             peers: AtomicUsize::new(1),
             last: AtomicU64::new(0),
         });
-        let mut lead = Lead { group, buf: 0, live: false, next: 0, queue: Default::default() };
+        let mut lead = Lead { group, seq: 1, buf: 0, live: false, next: 0, queue: Default::default() };
         let mut speaker = Vec::new();
         // Both blocks were decoded before the destination changed.
         lead.queue.push_back((0, vec![1, 2, 3, 4], false));
@@ -1227,6 +1297,7 @@ mod tests {
                 sync_volume: false,
             },
             delay: AtomicI64::new(0),
+            stream_seq: AtomicU64::new(0),
             output: Mutex::new(Output::Shared(Side::Both)),
             partners: Mutex::new(vec!["lead".into()]),
             sticky: AtomicBool::new(false),
@@ -1249,17 +1320,14 @@ mod tests {
     fn clock_sync_filters_jitter_and_tracks_monotonic_drift() {
         let mut clock = ClockSync::new(0);
         /* Пока звук молчит, offset сразу прыгает к замеру с минимальным RTT. */
-        assert!(!clock.observe(1_000_000, 1_500_000, 1_006_000, false));
+        clock.observe(1_000_000, 1_500_000, 1_006_000, false);
         assert_eq!(clock.offset, -497_000);
-        /* Всплеск RTT по Wi-Fi игнорируется в пользу быстрого замера из окна. */
-        assert!(!clock.observe(3_000_000, 3_500_000, 3_120_000, true));
+        /* Задержанный пакет с большим RTT (> 30 мс) полностью отбрасывается. */
+        clock.observe(3_000_000, 3_500_000, 3_120_000, true);
         assert_eq!(clock.offset, -497_000);
-        /* Во время воспроизведения плавный дрейф кварца выбирается небольшим шагом без сброса ALSA. */
+        /* Во время воспроизведения плавный дрейф кварца выбирается шагом до 250 мкс без сброса ALSA. */
         let mut live = ClockSync::new(10_000);
-        assert!(!live.observe(5_000_000, 4_992_000, 5_004_000, true));
-        assert_eq!(live.offset, 10_600);
-        /* Скачок больше 45 мс во время игры сигнализирует о необходимости переоткрыть вывод. */
-        assert!(live.observe(7_000_000, 6_800_000, 7_002_000, true));
-        assert_eq!(live.offset, 201_000);
+        live.observe(5_000_000, 4_992_000, 5_004_000, true);
+        assert_eq!(live.offset, 10_250);
     }
 }
