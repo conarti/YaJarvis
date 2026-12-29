@@ -331,7 +331,7 @@ pub(crate) async fn watch(engine: Weak<crate::engine::Engine>, data_dir: PathBuf
                             }
                             if lead.is_none() {
                                 let buf_us = if low_lat_cur { LOW_LATENCY_BUF_US } else { STABLE_BUF_US };
-                                lead = crate::multiroom::Lead::connected_with_buffer(buf_us);
+                                lead = crate::multiroom::Lead::connected_live(buf_us);
                                 if lead.is_none() {
                                     break;
                                 }

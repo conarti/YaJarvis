@@ -948,7 +948,14 @@ async fn stream_mp3(
                 lead.finish(pipe).await.map_err(|e|e.to_string())?;
             }
         }
-        if group.is_none(){group=crate::multiroom::Lead::connected();}
+        if group.is_none() {
+            group = crate::multiroom::Lead::connected();
+            if group.is_some() && !first_audio {
+                /* Сбрасываем накопленный в aplay 350-мс соло-предбуфер при входе ведомой колонки в середину трека. */
+                stdin = None;
+                drop(player_guard.take());
+            }
+        }
         out_bytes.clear();
         eq.refresh();
         for &(l, r) in &resampled {

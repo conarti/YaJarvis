@@ -679,7 +679,7 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
                         key,
                         host: Some(ip),
                         side: Side::Both,
-                        delay: current().map_or(0, |g| g.cfg.delay),
+                        delay: current().map_or(0, |g| g.delay_ms()),
                         remote_only: false,
                         local_only: false,
                         partner: Some(link.peer.id.clone()),

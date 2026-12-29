@@ -13,7 +13,7 @@
     if (busy) return;
     const seq=++queryId;
     try{const data=await api("GET",url,undefined,{signal:controller.signal});
-      if(seq===queryId){if(!group)delay=data.delay||0;group=data}
+      if(seq===queryId){if(!busy)delay=data.delay||0;group=data}
     }catch{/* Сдвиг звука покажем, когда колонка ответит. */}
   }
   onMount(()=>{void load();const id=setInterval(()=>{if(!document.hidden)void load()},5000);return ()=>{controller.abort();clearInterval(id)}});
@@ -88,7 +88,7 @@
     <div class="sec-b">
       <div class="f">
         <label for="room-delay">Сдвиг звука</label>
-        <SettingRange id="room-delay" label="Сдвиг звука" min={-120} max={120} step={5} value={delay}
+        <SettingRange id="room-delay" label="Сдвиг звука" min={-300} max={300} step={5} value={delay}
           format={(value) => value + " мс"} disabled={!!busy}
           onchange={(value) => { delay = value; return action("delay"); }} />
         <small>Если звук на колонках расходится, подвиньте ползунок до совпадения.</small>
