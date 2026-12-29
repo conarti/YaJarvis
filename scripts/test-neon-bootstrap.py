@@ -8,9 +8,17 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import neon_bootstrap as setup
+import neon_family as family
 
 
 class Installation(unittest.TestCase):
+    def test_allowed_users_accepts_macos_hex_output_but_does_not_transform_tokens(self):
+        labels = "мама=101, папа=102, брат=103"
+        for value in (labels, labels.encode().hex().upper()):
+            with patch("neon_family.subprocess.check_output", return_value=(value + "\n").encode()):
+                self.assertEqual(family.keychain("YaJarvis-Telegram-Parents", "allowed_users"), labels)
+                self.assertEqual(family.keychain("YaJarvis-Telegram-Parents", "bot"), value)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

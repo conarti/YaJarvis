@@ -33,10 +33,14 @@ def keychain(service, account, identity=None):
         ("YaJarvis-Telegram-Parents", "bot"),
         ("YaJarvis-Telegram-Parents", "allowed_users"),
     }:
-        return subprocess.check_output(
+        value = subprocess.check_output(
             ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
             stderr=subprocess.DEVNULL,
         ).decode().rstrip("\n")
+        # macOS security -w may hex-encode an item containing Cyrillic text.
+        if account == "allowed_users" and re.fullmatch(r"(?:[a-fA-F0-9]{2})+", value):
+            value = bytes.fromhex(value).decode("utf-8")
+        return value
     # The prepared Security.framework helper disables authentication UI. Locked
     # Keychain / unapproved legacy ACLs fail closed instead of opening a dialog.
     bridge = pki_root(identity) / "tools/keychain"
