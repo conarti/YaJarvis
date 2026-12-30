@@ -112,18 +112,36 @@ pub fn messaging_tool(name: &str) -> bool {
         || name.ends_with("telegram_remind")
         || matches!(name, "telegram_send_image" | "telegram_send_pc_capture")
 }
-pub fn safe_definition(mut def: Value) -> Value {
+pub fn safe_definition(def: Value) -> Value {
+    safe_definition_for(None, def)
+}
+pub fn safe_definition_for(host: Option<&Host>, mut def: Value) -> Value {
     if def["name"].as_str().is_some_and(messaging_tool) {
+        let multi = host.is_some_and(|h| recipients(h).ids.len() > 1);
         if let Some(p) = def["parameters"]["properties"].as_object_mut() {
             p.remove("chat_id");
-            p.insert("recipient".into(),json!({"type":"string","description":"Имя адресата, прямо названное пользователем. Если имя не названо, спроси кому отправить. Числовые ID не принимаются."}));
+            if multi {
+                p.insert(
+                    "recipient".into(),
+                    json!({
+                        "type": "string",
+                        "description": "Имя адресата, прямо названное пользователем. Если имя не названо, спроси кому отправить. Числовые ID не принимаются."
+                    }),
+                );
+            } else {
+                p.remove("recipient");
+            }
         }
         if let Some(r) = def["parameters"]["required"].as_array_mut() {
-            r.retain(|v| v != "chat_id");
+            r.retain(|v| v != "chat_id" && (multi || v != "recipient"));
         }
-        def["description"] = json!(
-            "Отправка или напоминание Telegram только названному получателю. Не используй последний чат. Если адресат неизвестен, спроси кому отправить."
-        );
+        if multi {
+            const SUFFIX: &str = " Доступно несколько получателей: передай recipient с названным именем, а если адресат не назван - спроси, кому отправить.";
+            let base = def["description"].as_str().unwrap_or("").trim();
+            if !base.contains("Доступно несколько получателей") {
+                def["description"] = json!(format!("{base}{SUFFIX}"));
+            }
+        }
     }
     def
 }

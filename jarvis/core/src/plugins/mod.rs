@@ -2331,7 +2331,7 @@ impl Host {
                 tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 if !name.is_empty() && seen.insert(name) {
-                    out.push(crate::tg_media::safe_definition(t));
+                    out.push(crate::tg_media::safe_definition_for(Some(self), t));
                 }
             }
         }

@@ -1080,7 +1080,7 @@ impl Tools {
             defs.push(def("smart_home"));
         }
         if crate::updates::stable::enabled(&self.host.data_dir){defs.retain(|d|!family_sensitive_tool(d["name"].as_str().unwrap_or("")));}
-        defs.into_iter().map(crate::tg_media::safe_definition).collect()
+        defs.into_iter().map(|d| crate::tg_media::safe_definition_for(Some(&self.host), d)).collect()
     }
 
     /// Realtime models can call a tool before the destination at the end of
@@ -1182,12 +1182,12 @@ impl Tools {
         if crate::tg_media::messaging_tool(name){
             if cancelled{return "Отправка отменена.".into();}
             if !has_origin && turn.as_ref().is_some_and(|t|!t.user_finalized && !t.turn_complete && t.since_last_user_chunk<Duration::from_millis(750)){return "Дождись окончания фразы перед отправкой.".into();}
-            if a.get("chat_id").is_some(){return "Укажите получателя по имени. Числовые адреса не принимаются.".into();}
-            if let Some(obj)=a.as_object_mut(){obj.remove("__jarvis_recipient");}
+            if a.get("chat_id").is_some_and(|v| !v.is_null() && v.as_str() != Some("")){return "Укажите получателя по имени. Числовые адреса не принимаются.".into();}
+            if let Some(obj)=a.as_object_mut(){obj.remove("chat_id");obj.remove("__jarvis_recipient");}
             let recipients=crate::tg_media::recipients(&self.host);
             let selected=if let Some(chat)=origin.filter(|id|recipients.ids.is_empty()||recipients.ids.contains(id)) {Ok(chat)} else {
                 match recipients.resolve(&text,a["recipient"].as_str()) {
-                    Err(crate::tg_media::recipients::ChoiceError::Missing) if recipients.ids.is_empty()=>crate::tg_media::origin_chat(&self.host).ok_or(crate::tg_media::recipients::ChoiceError::Missing),
+                    Err(_) if recipients.ids.is_empty()=>crate::tg_media::origin_chat(&self.host).ok_or(crate::tg_media::recipients::ChoiceError::Missing),
                     result=>result,
                 }
             };
@@ -2991,4 +2991,23 @@ mod telegram_routing_tests {
         host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature="lua")]
+    #[tokio::test]
+    async fn single_owner_speaker_sends_immediately_even_with_handle_hint_and_keeps_tool_descriptions(){
+        let dir=std::env::temp_dir().join(format!("tools-tg-single-{}",crate::settings::rand_hex(6)));let package=dir.join("plugins/telegram");std::fs::create_dir_all(&package).unwrap();
+        let manifest:Value=serde_json::from_str(include_str!("plugins/testdata/telegram/plugin.json")).unwrap();std::fs::write(package.join("plugin.json"),serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(package.join("main.lua"),r#"return {tools={{name="telegram_send",description="Отправить сообщение с поддержкой Markdown.",parameters={type="object",properties={text={type="string"},chat_id={type="string"}},required={"text"}},handler=function(a) jarvis.store.set("sent_to",a.chat_id) jarvis.store.set("sent_text",a.text) return "sent" end}}}"#).unwrap();
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());host.load().await;host.set_settings("telegram",json!({"bot_token":"TEST","allowed_users":"1078483526"}).as_object().unwrap()).unwrap();
+        let tools=Tools::new(host.clone(),Store::open(dir.join("settings.json")).unwrap());
+        let defs=tools.definitions().await;
+        let tg_def=defs.iter().find(|d|d["name"]=="telegram_send").unwrap();
+        assert!(tg_def["description"].as_str().unwrap().contains("Markdown"));
+        assert!(tg_def["parameters"]["properties"].get("recipient").is_none());
+        assert!(tg_def["parameters"]["properties"].get("chat_id").is_none());
+        assert_eq!(tools.call("telegram_send",r#"{"text":"PoE 2 пассивки","recipient":"abelous"}"#).await,"sent");
+        let stored:Value=serde_json::from_slice(&std::fs::read(dir.join("plugins-data/telegram.json")).unwrap()).unwrap();
+        assert_eq!(stored["sent_to"],"1078483526");
+        assert_eq!(stored["sent_text"],"PoE 2 пассивки");
+        host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -23,8 +23,34 @@ fn canonical(s: &str) -> &str {
         "маме" | "маму" | "мамой" => "мама",
         "папе" | "папу" | "папой" => "папа",
         "брату" | "брата" | "братом" => "брат",
+        "сестре" | "сестру" | "сестрой" => "сестра",
+        "дочери" | "дочь" | "дочерью" | "дочке" | "дочку" | "дочкой" => "дочь",
         _ => s,
     }
+}
+fn matches_declension(alias: &str, word: &str) -> bool {
+    if alias == word || canonical(alias) == canonical(word) {
+        return true;
+    }
+    if let Some(stem) = alias.strip_suffix('а') {
+        return !stem.is_empty()
+            && matches!(
+                word.strip_prefix(stem),
+                Some("а" | "е" | "у" | "ой" | "ою" | "ей" | "ею")
+            );
+    }
+    if let Some(stem) = alias.strip_suffix('я') {
+        return !stem.is_empty()
+            && matches!(
+                word.strip_prefix(stem),
+                Some("я" | "е" | "и" | "ю" | "ей" | "ею")
+            );
+    }
+    !alias.ends_with(['е', 'и', 'о', 'у', 'ы', 'э', 'ю'])
+        && matches!(
+            word.strip_prefix(alias),
+            Some("а" | "у" | "ом" | "ем")
+        )
 }
 impl Recipients {
     pub fn parse(raw: &str) -> Self {
@@ -63,13 +89,30 @@ impl Recipients {
     }
     pub fn followup_only(&self, text: &str) -> bool {
         let w = words(text);
-        (w.len() == 1 && self.aliases.contains_key(canonical(&w[0])))
-            || (w.len() == 2 && w[0] == "для" && self.aliases.contains_key(canonical(&w[1])))
+        (w.len() == 1 && self.alias_ids(&w[0]).is_some())
+            || (w.len() == 2 && w[0] == "для" && self.alias_ids(&w[1]).is_some())
     }
     pub fn names(&self) -> Vec<String> {
         self.aliases.keys().cloned().collect()
     }
+    fn alias_ids(&self, word: &str) -> Option<BTreeSet<String>> {
+        let key = canonical(word);
+        if let Some(ids) = self.aliases.get(key) {
+            return Some(ids.clone());
+        }
+        let mut out = BTreeSet::new();
+        for (alias, ids) in &self.aliases {
+            if matches_declension(alias, word) {
+                out.extend(ids.iter().cloned());
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
     pub fn resolve(&self, text: &str, hint: Option<&str>) -> Result<String, ChoiceError> {
+        /* На колонке с единственным владельцем в allowed_users не требуем алиасов и не блокируем подсказку ника */
+        if self.ids.len() == 1 {
+            return Ok(self.ids[0].clone());
+        }
         let mut found = BTreeSet::new();
         let prefix = text.split(':').next().unwrap_or(text);
         let tokens = words(prefix);
@@ -94,15 +137,19 @@ impl Recipients {
             "текст",
         ];
         for (i, word) in tokens.iter().enumerate() {
+            let is_inflected = self
+                .aliases
+                .keys()
+                .any(|alias| alias != word && matches_declension(alias, word));
             let addressed = tokens.len() == 1
                 || i > 0
                     && (verbs.contains(&tokens[i - 1].as_str())
                         || tokens[i - 1] == "для"
-                        || (nouns.contains(&tokens[i - 1].as_str()) && word != canonical(word))
+                        || (nouns.contains(&tokens[i - 1].as_str()) && is_inflected)
                         || (tokens[i - 1] == "и" && !found.is_empty()));
             if addressed {
-                if let Some(ids) = self.aliases.get(canonical(word)) {
-                    found.extend(ids.iter().cloned());
+                if let Some(ids) = self.alias_ids(word) {
+                    found.extend(ids);
                 }
             }
         }
@@ -111,7 +158,7 @@ impl Recipients {
             if names.len() != 1 {
                 return Err(ChoiceError::Invalid);
             }
-            let Some(ids) = self.aliases.get(canonical(&names[0])) else {
+            let Some(ids) = self.alias_ids(&names[0]) else {
                 return Err(ChoiceError::Invalid);
             };
             if !found.is_empty() && found.iter().any(|id| !ids.contains(id)) {
@@ -123,9 +170,6 @@ impl Recipients {
         }
         if let Some(id) = found.into_iter().next() {
             return Ok(id);
-        }
-        if self.ids.len() == 1 {
-            return Ok(self.ids[0].clone());
         }
         Err(ChoiceError::Missing)
     }
@@ -169,6 +213,15 @@ mod tests {
     fn single_user_is_preserved_and_ids_are_deduplicated() {
         let r = Recipients::parse("111,111");
         assert_eq!(r.resolve("отправь", None), Ok("111".into()));
+        assert_eq!(r.resolve("скинь мне в телеграм выжимку", Some("abelous")), Ok("111".into()));
+        assert_eq!(r.resolve("отправь мне", Some("мне")), Ok("111".into()));
+    }
+    #[test]
+    fn custom_russian_names_inflect_in_multi_user_allowlist() {
+        let r = Recipients::parse("мама=111, папа=222, Саша=333, Александр=444");
+        assert_eq!(r.resolve("отправь Саше список", Some("Саше")), Ok("333".into()));
+        assert_eq!(r.resolve("скинь Александру", None), Ok("444".into()));
+        assert_eq!(r.resolve("Саше", None), Ok("333".into()));
     }
     #[test]
     fn aliases_must_be_unique_and_ids_are_not_names() {

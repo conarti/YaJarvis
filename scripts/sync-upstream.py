@@ -147,7 +147,7 @@ def prepare_branch(repo, target):
 
 class SyncUpstreamTests(unittest.TestCase):
     def test_semver_sorting_ignores_fork_tags(self):
-        tags = ["v0.11.7", "v0.11.7-neon.24", "v0.11.10", "v0.11.9", "neon-family-1"]
+        tags = ["v0.11.7", "v0.11.9-r1", "v0.11.10", "v0.11.9", "family-1"]
         self.assertEqual(parse_semver_tags(tags), ["v0.11.10", "v0.11.9", "v0.11.7"])
 
     def test_subsystem_grouping(self):

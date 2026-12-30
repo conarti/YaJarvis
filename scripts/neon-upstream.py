@@ -77,7 +77,7 @@ def fetch_releases():
 class ReportTests(unittest.TestCase):
     def test_numeric_order_and_untrusted_fields(self):
         rows = [dict(tag_name=t, body="$(not-executed)", html_url="https://untrusted.invalid/")
-                for t in ("v0.11.9", "v0.11.10", "v0.11.7-neon.999", "bad\n::error::")]
+                for t in ("v0.11.9", "v0.11.10", "v0.11.9-r1", "v0.11.7-neon.999", "bad\n::error::")]
         text = report(rows, "v0.11.7")
         self.assertLess(text.index("v0.11.10"), text.index("v0.11.9"))
         self.assertNotIn("untrusted", text)

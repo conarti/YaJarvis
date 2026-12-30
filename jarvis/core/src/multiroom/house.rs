@@ -2984,6 +2984,11 @@ pub fn explicit_messenger(text: &str) -> bool {
                 | "телеге"
                 | "telegram"
                 | "тг"
+                | "бот"
+                | "бота"
+                | "боту"
+                | "боте"
+                | "личку"
         )
     })
 }

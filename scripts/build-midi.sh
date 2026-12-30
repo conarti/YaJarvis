@@ -4,7 +4,17 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${1:-$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')}"
+default_version() {
+  local base
+  base="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 | sed 's/^v//')"
+  if [ -n "$base" ]; then
+    echo "${base}-r1"
+  else
+    git describe --tags --always --dirty 2>/dev/null | sed 's/^v//'
+  fi
+}
+
+VERSION="${1:-$(default_version)}"
 [[ "$VERSION" =~ ^[0-9][0-9A-Za-z._+-]{0,63}$ ]] || { echo "Укажите версию выпуска"; exit 1; }
 KIT="$ROOT/.buildkit"
 BLOBS="$KIT/station-blobs"
@@ -55,7 +65,7 @@ fi
 
 export JARVIS_UI="$ROOT/build/ui/panel"
 export JARVIS_VERSION="$VERSION"
-export JARVIS_REPO="newfpv/YaJarvis"
+export JARVIS_REPO="conarti/YaJarvis"
 
 if [ "${CHECK_ONLY:-0}" = "1" ]; then
   (cd jarvis && cargo check --locked --target aarch64-unknown-linux-musl -p jarvis -p jarvis-station)
