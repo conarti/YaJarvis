@@ -213,6 +213,10 @@ pub(crate) fn apply(dir: &Path, store: &Store, model: &str) -> io::Result<()> {
         if matches!(
             *file,
             "settings.json"
+                | "secrets.key"
+                | "panel-tls.crt"
+                | "panel-tls.key"
+                | "panel-tls.json"
                 | "speaker-home.json"
                 | "adb.lan-closed"
                 | "ssh.lan-closed"
@@ -271,7 +275,6 @@ pub(crate) fn apply(dir: &Path, store: &Store, model: &str) -> io::Result<()> {
         let mut clean = crate::family_profile::family_profile(old);
         clean.password_hash = old.password_hash.clone();
         clean.onboarded = true;
-        clean.plugins_warned = old.plugins_warned;
         clean.update_check = false;
         clean.update_auto = false;
         clean.local_domain = old.local_domain.clone();

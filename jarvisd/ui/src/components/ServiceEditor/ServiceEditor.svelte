@@ -149,7 +149,7 @@
       </div>
     {/if}
   {:else}
-    <AccountSettings {id} state={snapshot} {action} {keydown} />
+    <AccountSettings {id} state={snapshot} {action} {keydown} {refresh} />
   {/if}
 </div>
 

@@ -1,5 +1,5 @@
 use jarvis_station::{
-    CORE, FAILURE, NEXT, PENDING, PREVIOUS, Pending, atomic, family, sha256, sync_dir,
+    CORE, FAILURE, NEXT, PENDING, PREVIOUS, PROBATION, Pending, atomic, family, sha256, sync_dir,
 };
 use std::{
     env, fs, io,
@@ -40,14 +40,22 @@ fn main() -> io::Result<()> {
     loop {
         match supervise(&data, &runtime) {
             Ok(()) => return Ok(()),
-            Err(error) => eprintln!("jarvis-supervisor: {error}"),
+            Err(error) => eprintln!("jarvis-supervisor: {error}, пробую снова"),
         }
         if STOP.load(Ordering::Relaxed) {
             return Ok(());
         }
         sleep_interruptible(Duration::from_secs(10));
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(());
+        }
     }
 }
+
+/// Сколько раз за включение перезапускаем ядро из-за памяти. Если ему и вправду нужно больше,
+/// бесконечные перезапуски хуже.
+const RSS_RESTARTS: u32 = 3;
+const CRASHES_ON_PROBATION: u32 = 3;
 
 const DEFAULT_MAX_RSS_KB: u64 = 98_304;
 const RSS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -106,7 +114,9 @@ fn sleep_interruptible(d: Duration) {
     }
 }
 
+/// Любой сбой посреди присмотра останавливает и само ядро: иначе через 10 секунд запустилось бы второе.
 struct Core(Child);
+
 impl Drop for Core {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
@@ -125,6 +135,8 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let rss_limit = max_rss_kb();
     let mut backoff = Backoff::default();
     let mut family_started = Instant::now();
+    let mut memory_restarts = 0;
+    let mut probation: Option<(Instant, u32)> = None;
     while !STOP.load(Ordering::Relaxed) && !data.join("disabled").exists() {
         if let Some(tx) = family::transaction(data)? {
             if data.join(family::ROLLBACK).exists()
@@ -207,20 +219,23 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             Ok(child) => {
                 let mut core = Core(child);
                 let child = &mut core.0;
-                if let Err(error) = fs::write(runtime.join("jarvisd.pid"), child.id().to_string()) {
-                    terminate(child);
-                    return Err(error);
-                }
+                fs::write(runtime.join("jarvisd.pid"), child.id().to_string())?;
                 if let Some(pending) = update {
                     if wait_ready(child, &ready, &pending.version, pending.family_release_id)? {
-                        remove(&marker)?;
-                        sync_dir(data)?;
                         if pending.family_release_id.is_some() {
+                            remove(&marker)?;
+                            sync_dir(data)?;
                             let mut tx = family::transaction(data)?
                                 .ok_or_else(|| io::Error::other("Family transaction missing"))?;
                             tx.phase = "probation".into();
                             family::save_transaction(data, &tx)?;
                             family_started = Instant::now();
+                            probation = None;
+                        } else {
+                            if let Err(error) = remove(&marker).and_then(|()| sync_dir(data)) {
+                                eprintln!("jarvis-supervisor: отметка обновления осталась ({error})");
+                            }
+                            probation = Some((Instant::now(), 0));
                         }
                     } else {
                         terminate(child);
@@ -238,7 +253,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                         terminate(child);
                         break;
                     }
-                    if let Some(limit) = rss_limit
+                    if let Some(limit) = rss_limit.filter(|_| memory_restarts < RSS_RESTARTS)
                         && last_rss_check.elapsed() >= RSS_CHECK_INTERVAL
                     {
                         last_rss_check = Instant::now();
@@ -254,7 +269,8 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                             }
                             false
                         }) {
-                            stopped_by_us=true;
+                            memory_restarts += 1;
+                            stopped_by_us = true;
                             terminate(child);
                             break;
                         }
@@ -274,6 +290,15 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                             if tx.crashes >= 3 {
                                 family::restore(data, "Family release crashed repeatedly")?;
                             }
+                        }
+                    } else if let Some((_, crashes)) =
+                        probation.as_mut().filter(|(since, _)| since.elapsed() < PROBATION)
+                    {
+                        *crashes += 1;
+                        if *crashes >= CRASHES_ON_PROBATION && previous.is_file() && !marker.exists() {
+                            eprintln!("jarvis-supervisor: новая сборка падает, возвращаю прежнюю");
+                            rollback(data, "Новая сборка падала после запуска, вернул прежнюю")?;
+                            probation = None;
                         }
                     }
                 }
@@ -403,7 +428,8 @@ fn terminate(child: &mut Child) {
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
-    for _ in 0..20 {
+    // Плагины ядро останавливает по одному, на каждый уходит до двух секунд.
+    for _ in 0..45 {
         if child.try_wait().is_ok_and(|status| status.is_some()) {
             return;
         }
@@ -444,6 +470,15 @@ mod tests {
             Duration::from_secs(1)
         );
         assert_eq!(b.next_delay(Duration::from_secs(1)), Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_does_not_leave_the_core_running() {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        drop(Core(child));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "ядро осталось без присмотра");
     }
 
     #[test]

@@ -69,6 +69,9 @@ pub fn use_vpn(s: &Settings, svc: &str) -> bool {
     if svc == "yandex" {
         return s.proxy_yandex;
     }
+    if svc.starts_with("plugin:") {
+        return use_vpn(s, "plugins");
+    }
     NET_SERVICES.iter().find(|n| n.0 == svc).is_none_or(|n| n.2)
 }
 
@@ -299,17 +302,23 @@ pub(crate) fn pct(s: &str) -> String {
 
 pub fn memory_state(s: &Settings, host: &crate::plugins::Host) -> Value {
     let has = |p: &str| crate::llm::memory_available(host, s, p);
-    let active = crate::llm::memory_candidates(host, s).first().copied();
+    let candidates = crate::llm::memory_candidates(host, s);
+    let active = candidates.first().copied();
     let backend = catalog().get("backend_models").cloned().unwrap_or(json!([]));
     json!({
-        "separate": s.memory.separate, "off": s.memory.off, "provider": s.memory.provider, "model": s.memory.model,
+        "separate": s.memory.separate, "people": s.memory.people, "off": s.memory.off, "provider": s.memory.provider, "model": s.memory.model,
         "has": {"chatgpt": has("chatgpt"), "gemini": has("gemini"), "openai": has("openai")},
         "models": {"chatgpt": backend, "gemini": [crate::llm::GEMINI_TEXT_MODEL], "openai": backend},
+        "candidates": candidates,
         "active": active, "active_model": active.map(|provider| crate::llm::memory_model(s, provider)),
     })
 }
 
-pub async fn state(State(app): State<App>) -> Json<Value> {
+pub async fn state(
+    State(app): State<App>,
+    https_ext: Option<axum::Extension<super::tls::IsHttps>>,
+) -> Json<Value> {
+    let active_https = https_ext.is_some_and(|e| e.0.0);
     let (xiaomi,smartlife)=tokio::join!(
         super::home_vendor::state(&app,"xiaomi"),
         super::home_vendor::state(&app,"smartlife")
@@ -379,37 +388,15 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         &tz,
     );
     let mut vpn: Map<String, Value> = NET_SERVICES.iter().map(|n| (n.0.to_string(), use_vpn(&s, n.0).into())).collect();
-    const VPN_EXCLUDED_PLUGINS: &[&str] = &[
-        "vpn",
-        "training",
-        "vosk",
-        "homeassistant",
-        "yandexhome",
-        "xiaomi",
-        "smartlife",
-        "youtube",
-        "chatgpt",
-        "openai",
-        "gemini",
-        "grok",
-        "elevenlabs",
-    ];
-    let mut vpn_plugins: Vec<Value> = Vec::new();
-    for p in app.plugins.list() {
-        let Some(pid) = p.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        if VPN_EXCLUDED_PLUGINS.contains(&pid) {
-            continue;
-        }
+    let net_plugins = app.plugins.network_plugins();
+    for (pid, _) in &net_plugins {
         let key = format!("plugin:{pid}");
         vpn.insert(key.clone(), use_vpn(&s, &key).into());
-        vpn_plugins.push(json!({
-            "id": key,
-            "plugin_id": pid,
-            "name": p.get("name").and_then(Value::as_str).unwrap_or(pid),
-            "enabled": p.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-        }));
+    }
+    for (k, &v) in &s.vpn {
+        if k.starts_with("plugin:") && !vpn.contains_key(k) {
+            vpn.insert(k.clone(), v.into());
+        }
     }
     let mut night = s.night.clone();
     night.fill();
@@ -454,13 +441,14 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "profiles": s.profiles, "active": s.active, "last_profile": app.engine.last_profile(), "prompts": s.prompts, "live_voices": s.live_voices,
         "keys": {"openai": mask(&s.openai_key), "gemini": mask(&s.gemini_key), "grok": mask(&s.grok_key),
                  "elevenlabs": mask(&s.elevenlabs_key), "yandex": mask(&s.yandex_token)},
-        "eleven_keys": eleven, "gemini_keys": gemini, "gemini_pool": gemini_pool_summary, "vpn": vpn, "vpn_plugins": vpn_plugins,
+        "eleven_keys": eleven, "gemini_keys": gemini, "gemini_pool": gemini_pool_summary, "vpn": vpn,
         "chatgpt": {"accounts": crate::chatgpt_accounts::summary(&s)["accounts"], "active_id": s.chatgpt_active, "auto_switch":s.chatgpt_auto_switch, "signed_in": crate::settings::has_all(&s.chatgpt, &["refresh", "account"]),
                     "plan": str_of(&s.chatgpt, "plan"), "email": str_of(&s.chatgpt, "email"),
                     "login": chatgpt_login, "chat": super::memory::chat_state(&app), "memory": memory_state(&s,&app.plugins), "limited_until": crate::chatgpt::LIMITED_UNTIL.load(std::sync::atomic::Ordering::Relaxed)},
         "vless": vless,
         "vpn_subscriptions": vpn_subscriptions,
         "vpn_auto_switch": s.vpn_auto_switch,
+        "chatgpt_voice_transport": s.chatgpt_voice_transport,
         "youtube": super::music::youtube_state(&app).await,
         "yandex_music": yandex_music,
         "bio": app.bio.list_view(),
@@ -484,20 +472,23 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                     "clock_display": app.engine.leds.clock_display_available(),
                     "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
+                    "barge_in_paused_until": app.engine.own_voice.paused(crate::own_voice::unix_now()),
                     "mics": crate::mic_stats::health(),
                     "local_domain": app.mdns.active_domain(),
                     "panel_port": app.mdns.panel_port(),
                     "wake_model": app.engine.listener.ready.load(std::sync::atomic::Ordering::Relaxed), "talking": app.engine.talking(), "busy": !super::plugins::idle(&app), "uptime_s": app.started.elapsed().as_secs(), "volume": vol_pair.0, "volume_pct": vol_pair.1},
-        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "end_chime": s.end_chime, "wake_reply_enabled": s.wake_reply_enabled, "wake_reply_instant": s.wake_reply_instant, "wake_reply_sound": &s.wake_reply_sound, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
-                     "mic_gain_db": s.mic_gain_db, "smart_volume": s.smart_volume, "smart_speaker_volume": s.smart_speaker_volume, "music_eq": s.music_eq, "room_eq":s.room_eq, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
-                     "timezone": s.timezone, "volume": s.volume, "voice_volume": s.voice_volume(), "music_volume": s.music_volume, "bt_volume": s.bt_volume, "bt_mix_enabled": s.bt_mix_enabled, "bt_volume_linked": s.bt_volume_linked, "bt_stereo_enabled": s.bt_stereo_enabled, "bt_stereo_low_latency": s.bt_stereo_low_latency, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "lan_only": s.lan_only, "home_via": s.home_via,
-                     "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "led": s.led, "train_mode": s.train_mode,
+        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "ignore_mentions": s.ignore_mentions, "keep_assistant": s.keep_assistant, "whisper_reply": s.whisper_reply, "end_chime": s.end_chime, "wake_reply_enabled": s.wake_reply_enabled, "wake_reply_instant": s.wake_reply_instant, "wake_reply_sound": &s.wake_reply_sound, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
+                     "mic_gain_db": s.mic_gain_db, "echo_raw_mic": s.echo_raw_mic, "alice_wake_channels": s.alice_wake_channels, "smart_volume": s.smart_volume, "smart_speaker_volume": s.smart_speaker_volume, "music_eq": s.music_eq, "room_eq":s.room_eq, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
+                     "context": &s.context,
+                     "timezone": s.timezone, "volume": s.volume, "voice_volume": s.voice_volume(), "music_volume": s.music_volume, "bt_volume": s.bt_volume, "bt_mix_enabled": s.bt_mix_enabled, "bt_volume_linked": s.bt_volume_linked, "bt_stereo_enabled": s.bt_stereo_enabled, "bt_stereo_low_latency": s.bt_stereo_low_latency, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "lan_only": s.lan_only, "backup_include_sensitive": s.backup_include_sensitive, "home_via": s.home_via,
+                     "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "dns_servers": &s.dns_servers, "dns_mode": crate::dns::Mode::effective(&s.dns_mode, &s.dns_servers).as_str(), "led": s.led, "train_mode": s.train_mode,
                      "language": s.language, "night": night, "modes": s.modes, "limits": s.limits.clamped(), "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
-                     "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
-                     "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
+                     "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
+                     "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
-                     "bio_enabled": s.bio_enabled, "bio_filter": s.bio_filter, "bio_wake_threshold": s.bio_wake_threshold.clamp(40.0, 95.0), "bio_filter_threshold": s.bio_filter_threshold.clamp(45.0, 95.0), "stt_strip_fillers": s.stt_strip_fillers, "stt_strip_events": s.stt_strip_events, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
-                     "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
+                     "bio_filter": s.bio_filter, "bio_wake_threshold": s.bio_wake_threshold.clamp(40.0, 95.0), "bio_filter_threshold": s.bio_filter_threshold.clamp(45.0, 95.0), "stt_strip_fillers": s.stt_strip_fillers, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
+                     "onboarded": s.onboarded},
+        "panel": &s.panel,
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,
                        "vqe_fallback_raw": vqe_st.as_ref().is_some_and(|st| st.fallback_raw),
                        "vqe_preset": vqe_st.as_ref().map(|st| st.preset.as_str()).filter(|p| !p.is_empty()),
@@ -515,15 +506,18 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "plugin_wakes": app.plugins.wake_choices(|phrase| app.engine.plugin_word_available(phrase)),
         "spotcmd_available": app.data_dir.join("spotcmd").is_file(),
         "plugins": app.plugins.summary(),
+        "vpn_plugins": net_plugins.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
         "providers": app.plugins.service_providers(),
         "music_providers": app.plugins.music_providers().iter().map(|p| json!({"id": p.id, "name": p.name, "ready": p.ready})).collect::<Vec<_>>(),
         "text_plugins": app.plugins.text_plugins(),
         "stt_plugins": app.plugins.stt_plugins(),
         "tts_plugins": app.plugins.tts_plugins(),
         "realtime_plugins": app.plugins.realtime_plugins(),
-        "repo": crate::DEFAULT_REPO,
+        "repo": crate::PLUGINS_REPO,
+        "https": app.tls.info(&s, active_https),
         "security": super::remote_access::checks(&app.data_dir).await,
     });
+    out["dns"] = crate::dns::info(&app.data_dir);
     let o = out.as_object_mut().unwrap();
     for (k, v) in catalog() {
         o.insert(k.clone(), v.clone());

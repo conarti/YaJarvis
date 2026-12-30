@@ -18,6 +18,7 @@ pub const PROBATION_SECS: u64 = 600;
 const SAVED: &[&str] = &[
     "jarvisd",
     "settings.json",
+    "secrets.key",
     "seed.json",
     "plugins.json",
     "plugins",

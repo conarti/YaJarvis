@@ -423,7 +423,6 @@ pub(crate) fn family_profile(old: &crate::settings::Settings) -> crate::settings
     clean.maintenance = old.maintenance;
     clean.watchdog = old.watchdog;
     clean.stt_strip_fillers = old.stt_strip_fillers;
-    clean.stt_strip_events = old.stt_strip_events;
     clean.led = old.led.clone();
     clean.night = old.night.clone();
     clean.modes = old.modes.clone();

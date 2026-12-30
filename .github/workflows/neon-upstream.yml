@@ -18,4 +18,4 @@ jobs:
       - name: Verify the metadata reader offline
         run: python3 scripts/neon-upstream.py --self-test
       - name: Print official release metadata for review
-        run: python3 scripts/neon-upstream.py --baseline v0.11.7
+        run: python3 scripts/neon-upstream.py --baseline v0.11.9
