@@ -189,32 +189,88 @@ impl Proxy {
 
     pub async fn run(self: Arc<Self>, host: Arc<Host>) {
         let mut next_failover_check = Instant::now();
+        let mut next_fastest_check = Instant::now() + FASTEST_INITIAL_DELAY;
         let mut offset = 0;
         loop {
             self.refresh(&host).await;
-            let should_check = Instant::now() >= next_failover_check
+            let now = Instant::now();
+            let setup_failed = now >= next_failover_check
                 && self.st.read().unwrap().tun.as_ref().and_then(|t| t.info.as_ref())
                     .and_then(|info| info.get("tcp_tunnel_health")).is_some_and(tunnel_setup_failed);
-            if should_check {
-                next_failover_check = Instant::now() + Duration::from_secs(60);
+            if setup_failed {
+                next_failover_check = now + Duration::from_secs(60);
                 self.check_failover(&host, &mut offset).await;
+            } else if now >= next_fastest_check {
+                if self.store.dialog_voice_active() {
+                    /* Не трогаем активный голосовой звонок: откладываем замер до окончания разговора. */
+                    next_fastest_check = now + FASTEST_VOICE_BUSY_RETRY;
+                } else if self.st.read().unwrap().tun.is_some() {
+                    next_fastest_check = now + FASTEST_CHECK_INTERVAL;
+                    self.check_fastest(&host).await;
+                } else {
+                    next_fastest_check = now + FASTEST_INITIAL_DELAY;
+                }
             }
             let delay = {
                 let st = self.st.read().unwrap();
                 if st.link.is_empty() {
                     Duration::from_secs(60)
                 } else if st.tun.is_some() {
-                    Duration::from_secs(30)
+                    next_fastest_check
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_secs(1), Duration::from_secs(30))
                 } else {
                     Duration::from_secs(3)
                 }
             };
             tokio::select! {
-                _ = self.notify.notified() => {}
+                _ = self.notify.notified() => {
+                    let soon = Instant::now() + FASTEST_INITIAL_DELAY;
+                    if soon < next_fastest_check {
+                        next_fastest_check = soon;
+                    }
+                }
                 _ = host.vpn_changed.notified() => {}
                 _ = tokio::time::sleep(delay) => {}
             }
         }
+    }
+
+    async fn apply_candidate_switch(
+        &self,
+        host: &Host,
+        active: &str,
+        link: &str,
+        ok_log: &str,
+    ) -> bool {
+        let _lock = self.refresh_lock.lock().await;
+        let result = self.store.update(|s| -> std::io::Result<()> {
+            if s.vless != active || !failover_candidates(s).iter().any(|c| c == link) {
+                return Err(std::io::Error::other("VPN settings changed"));
+            }
+            s.vless = link.to_owned();
+            Ok(())
+        });
+        if result.is_err() {
+            return false;
+        }
+        self.refresh_inner(host).await;
+        if self.st.read().unwrap().tun.is_some() {
+            log::info!("{ok_log}");
+            return true;
+        }
+        let restored = self.store.update(|s| -> std::io::Result<()> {
+            if s.vless != link {
+                return Err(std::io::Error::other("VPN settings changed"));
+            }
+            s.vless = active.to_owned();
+            Ok(())
+        });
+        if restored.is_ok() {
+            self.refresh_inner(host).await;
+        }
+        log::warn!("VPN: не удалось применить выбранный сервер");
+        false
     }
 
     async fn check_failover(&self, host: &Host, offset: &mut usize) {
@@ -223,50 +279,153 @@ impl Proxy {
             return;
         }
         let Ok(provider) = vpn_provider(host) else { return };
-        // A service-specific failure is insufficient to switch networks.
         for _ in 0..2 {
-            if probe_node(&provider, &active).await != Some(false) {
+            if probe_node_outcome(&provider, &active).await != ProbeOutcome::Failed {
                 return;
             }
         }
 
-        let count = candidates.len().min(4);
+        let count = candidates.len().min(6);
         let start = *offset % candidates.len();
         *offset = start + count;
+        let mut best: Option<(&str, u64)> = None;
         for link in candidates.iter().cycle().skip(start).take(count) {
-            if probe_node(&provider, link).await != Some(true) {
-                continue;
+            if let ProbeOutcome::Reachable(ms) = probe_node_outcome(&provider, link).await
+                && best.is_none_or(|(_, best_ms)| ms < best_ms)
+            {
+                best = Some((link.as_str(), ms));
             }
-            let _lock = self.refresh_lock.lock().await;
-            // A user could have changed the selection, TLS profile or list during the probes.
-            let result = self.store.update(|s| -> std::io::Result<()> {
-                if s.vless != active || !failover_candidates(s).contains(link) {
-                    return Err(std::io::Error::other("VPN settings changed"));
-                }
-                s.vless.clone_from(link);
-                Ok(())
-            });
-            if result.is_err() {
-                return;
-            }
-            self.refresh_inner(host).await;
-            if self.st.read().unwrap().tun.is_some() {
-                log::info!("VPN: выбран доступный резервный сервер");
-            } else {
-                let restored = self.store.update(|s| -> std::io::Result<()> {
-                    if s.vless != *link {
-                        return Err(std::io::Error::other("VPN settings changed"));
-                    }
-                    s.vless.clone_from(&active);
-                    Ok(())
-                });
-                if restored.is_ok() {
-                    self.refresh_inner(host).await;
-                }
-                log::warn!("VPN: не удалось применить резервный сервер");
-            }
+        }
+        if let Some((link, ms)) = best {
+            let msg = format!("VPN: выбран доступный резервный сервер ({ms} мс)");
+            self.apply_candidate_switch(host, &active, link, &msg).await;
+        }
+    }
+
+    async fn check_fastest(&self, host: &Host) {
+        let (active, candidates) = self.store.with(|s| (s.vless.clone(), failover_candidates(s)));
+        if candidates.is_empty() || self.store.dialog_voice_active() {
             return;
         }
+        let Ok(provider) = vpn_provider(host) else { return };
+        let active_first = probe_node_outcome(&provider, &active).await;
+        if active_first == ProbeOutcome::Unsupported {
+            return;
+        }
+
+        let mut best: Option<(&str, u64)> = None;
+        for link in candidates.iter().take(MAX_LATENCY_CANDIDATES) {
+            if self.store.dialog_voice_active() {
+                return;
+            }
+            if let ProbeOutcome::Reachable(ms) = probe_node_outcome(&provider, link).await
+                && best.is_none_or(|(_, best_ms)| ms < best_ms)
+            {
+                best = Some((link.as_str(), ms));
+            }
+        }
+        let Some((best_link, best_ms)) = best else { return };
+
+        match active_first {
+            ProbeOutcome::Failed => {
+                if self.store.dialog_voice_active() {
+                    return;
+                }
+                match probe_node_outcome(&provider, &active).await {
+                    ProbeOutcome::Failed => {
+                        let msg = format!("VPN: активный сервер недоступен, выбран рабочий ({best_ms} мс)");
+                        self.apply_candidate_switch(host, &active, best_link, &msg).await;
+                    }
+                    ProbeOutcome::Reachable(active_ms)
+                        if should_switch_for_latency(active_ms, best_ms) =>
+                    {
+                        if let ProbeOutcome::Reachable(best_ms2) =
+                            probe_node_outcome(&provider, best_link).await
+                            && should_switch_for_latency(active_ms, best_ms2)
+                            && !self.store.dialog_voice_active()
+                        {
+                            let msg = format!(
+                                "VPN: автовыбор более быстрого сервера ({best_ms2} мс вместо {active_ms} мс)"
+                            );
+                            self.apply_candidate_switch(host, &active, best_link, &msg).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ProbeOutcome::Reachable(active_ms) => {
+                if !should_switch_for_latency(active_ms, best_ms) || self.store.dialog_voice_active() {
+                    return;
+                }
+                /* Повторный контрольный замер защищает от случайного всплеска пинга по Wi-Fi. */
+                let ProbeOutcome::Reachable(best_ms2) =
+                    probe_node_outcome(&provider, best_link).await
+                else {
+                    return;
+                };
+                if self.store.dialog_voice_active() {
+                    return;
+                }
+                match probe_node_outcome(&provider, &active).await {
+                    ProbeOutcome::Failed => {
+                        let msg = format!("VPN: активный сервер недоступен, выбран рабочий ({best_ms2} мс)");
+                        self.apply_candidate_switch(host, &active, best_link, &msg).await;
+                    }
+                    ProbeOutcome::Reachable(active_ms2)
+                        if should_switch_for_latency(active_ms2, best_ms2)
+                            && !self.store.dialog_voice_active() =>
+                    {
+                        let msg = format!(
+                            "VPN: автовыбор более быстрого сервера ({best_ms2} мс вместо {active_ms2} мс)"
+                        );
+                        self.apply_candidate_switch(host, &active, best_link, &msg).await;
+                    }
+                    _ => {}
+                }
+            }
+            ProbeOutcome::Unsupported => {}
+        }
+    }
+}
+
+const FASTEST_INITIAL_DELAY: Duration = Duration::from_secs(20);
+const FASTEST_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const FASTEST_VOICE_BUSY_RETRY: Duration = Duration::from_secs(60);
+const FASTEST_MIN_GAIN_MS: u64 = 80;
+const MAX_LATENCY_CANDIDATES: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Reachable(u64),
+    Failed,
+    Unsupported,
+}
+
+fn should_switch_for_latency(active_ms: u64, candidate_ms: u64) -> bool {
+    candidate_ms.saturating_add(FASTEST_MIN_GAIN_MS) <= active_ms
+        && candidate_ms.saturating_mul(4) <= active_ms.saturating_mul(3)
+}
+
+fn parse_probe_outcome(res: Result<Value, String>) -> ProbeOutcome {
+    let Ok(value) = res else {
+        return ProbeOutcome::Unsupported;
+    };
+    match value.get("ok").and_then(Value::as_bool) {
+        Some(true) => {
+            let valid_http = value
+                .get("code")
+                .and_then(Value::as_u64)
+                .is_none_or(|code| (200..400).contains(&code));
+            if !valid_http {
+                return ProbeOutcome::Failed;
+            }
+            let Some(ms) = value.get("ms").and_then(Value::as_u64) else {
+                return ProbeOutcome::Unsupported;
+            };
+            ProbeOutcome::Reachable(ms)
+        }
+        Some(false) => ProbeOutcome::Failed,
+        None => ProbeOutcome::Unsupported,
     }
 }
 
@@ -290,12 +449,11 @@ fn failover_candidates(s: &crate::settings::Settings) -> Vec<String> {
         .collect()
 }
 
-async fn probe_node(provider: &crate::plugins::Runtime, link: &str) -> Option<bool> {
-    let value = provider.request("vpn.probe", json!({"link": link, "timeout_ms": 4500}), Duration::from_secs(6)).await.ok()?;
-    if value["mode"] != "vless" {
-        return None;
-    }
-    Some(value["ok"].as_bool()? && value["code"] == 204)
+async fn probe_node_outcome(provider: &crate::plugins::Runtime, link: &str) -> ProbeOutcome {
+    let res = provider
+        .request("vpn.probe", json!({"link": link, "timeout_ms": 4500}), Duration::from_secs(6))
+        .await;
+    parse_probe_outcome(res)
 }
 
 /// Официальный плагин VPN удалён руками, и другого провайдера нет. Сломанный, выключенный или ещё не
@@ -366,6 +524,30 @@ mod tests {
         assert!(tunnel_setup_failed(&json!({"status":"setup_timeout","age_ms":120})));
         assert!(!tunnel_setup_failed(&json!({"status":"setup_failed","age_ms":90_000})));
         assert!(!tunnel_setup_failed(&json!({"status":"traffic_ok","age_ms":120})));
+    }
+
+    #[test]
+    fn latency_probe_accepts_hysteria2_and_requires_meaningful_gain() {
+        assert_eq!(
+            parse_probe_outcome(Ok(json!({"ok": true, "ms": 149, "code": 204, "mode": "hysteria2"}))),
+            ProbeOutcome::Reachable(149)
+        );
+        assert_eq!(
+            parse_probe_outcome(Ok(json!({"ok": true, "ms": 302, "code": 204, "mode": "vless"}))),
+            ProbeOutcome::Reachable(302)
+        );
+        assert_eq!(
+            parse_probe_outcome(Ok(json!({"ok": false, "ms": 4500, "mode": "hysteria2", "error": "timeout"}))),
+            ProbeOutcome::Failed
+        );
+        assert_eq!(
+            parse_probe_outcome(Err("WireGuard probe unsupported".into())),
+            ProbeOutcome::Unsupported
+        );
+        assert!(should_switch_for_latency(401, 149));
+        assert!(should_switch_for_latency(481, 302));
+        assert!(!should_switch_for_latency(149, 130));
+        assert!(!should_switch_for_latency(200, 145));
     }
 
     #[cfg(feature = "vpn")]

@@ -722,11 +722,39 @@ fn names_device(task: &[String], device: &str) -> bool {
     })
 }
 
+fn single_volume_command(task: &str) -> bool {
+    if single_command(task) {
+        return true;
+    }
+    const MORE: [&str; 24] = [
+        "и", "а", "но", "потом", "затем", "также", "тоже", "еще", "плюс", "после", "заодно", "если", "когда", "кроме", "пока", "весь", "все",
+        "всю", "везде", "всех", "оба", "обе", "или", "либо",
+    ];
+    let inner = task.trim().trim_end_matches(['.', '!', ' ']);
+    if inner.contains(['.', '!', '?', ';', '\n']) {
+        return false;
+    }
+    let w = words(task);
+    (1..=6).contains(&w.len())
+        && w.iter().any(|x| x.starts_with("громкост") || x.starts_with("звук"))
+        && !w.iter().any(|x| MORE.contains(&x.as_str()))
+}
+
 /// Фраза, которую можно сказать сразу после инструмента, без второго круга к модели.
 /// Подходят только известные успешные ответы: ошибка, вопрос или незнакомый текст вернут None.
 fn direct_reply(text: &str, name: &str, args: &str, result: &str) -> Option<String> {
     let task = text.rsplit(TASK_MARK).next().unwrap_or(text);
     let r = result.trim();
+    if name == "set_speaker_volume" {
+        return (single_volume_command(task) && r.starts_with("Громкость колонки ") && r.ends_with('.'))
+            .then(|| r.to_owned());
+    }
+    if name == "get_speaker_volume" {
+        return (single_command(task.trim_end_matches('?'))
+            && r.starts_with("Сейчас громкость колонки ")
+            && r.ends_with('.'))
+        .then(|| r.to_owned());
+    }
     let args = serde_json::from_str::<Value>(args).ok()?;
     let action = args["action"].as_str()?;
     // The reminder tool closes the dialog after saving, including after a clarification.
@@ -1205,6 +1233,18 @@ mod tests {
         let clarification = "Через пять минут давай, давай через пять минут";
         assert_eq!(sched(clarification, "set_reminder", reminder).as_deref(), Some(reminder));
         assert_eq!(sched(clarification, "set_reminder", "Укажите время напоминания"), None);
+        assert_eq!(
+            super::direct_reply("Громкость на тридцать", "set_speaker_volume", r#"{"level":30}"#, "Громкость колонки 30%.").as_deref(),
+            Some("Громкость колонки 30%.")
+        );
+        assert_eq!(
+            super::direct_reply("Какая сейчас громкость?", "get_speaker_volume", "{}", "Сейчас громкость колонки 3 из 10.").as_deref(),
+            Some("Сейчас громкость колонки 3 из 10.")
+        );
+        assert_eq!(
+            super::direct_reply("Громкость на тридцать и скажи погоду", "set_speaker_volume", r#"{"level":30}"#, "Громкость колонки 30%."),
+            None
+        );
     }
 
     #[test]

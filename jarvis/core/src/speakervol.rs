@@ -416,6 +416,16 @@ pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
     Ok(applied)
 }
 
+pub fn set_volume_percent_verified(pct: i64) -> Result<i64, String> {
+    note_user_volume_change();
+    let clamped = pct.clamp(0, 100);
+    if (is_alarm_vol_active() || is_alice_available()) && !mini1_direct_active() {
+        let lvl = ((clamped + 5) / 10).clamp(0, 10);
+        return set_volume_verified(lvl).map(|applied| applied * 10);
+    }
+    set_volume_percent(clamped)
+}
+
 fn normalize_volume_percent(pct: i64) -> i64 {
     (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5
 }

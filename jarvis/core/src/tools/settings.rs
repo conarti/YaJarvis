@@ -6,7 +6,6 @@ pub(crate) const KEYS: &[&str] = &[
     "bt_volume_linked",
     "bt_volume",
     "music_volume",
-    "voice_volume",
     "wake_enabled",
     "wake_interrupt",
     "voice_barge_in",
@@ -31,7 +30,7 @@ pub(crate) fn snapshot(store: &crate::settings::Store) -> Value {
     let mut out = json!({
         "bt_mix_enabled": if crate::multiroom::follower_active() { Value::Null } else { json!(crate::multiroom::mix_enabled(store)) },
         "bt_volume_linked": s.bt_volume_linked, "bt_volume": s.bt_volume,
-        "music_volume": s.music_volume, "voice_volume": s.active_profile().volume,
+        "music_volume": s.music_volume,
         "wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt,
         "voice_barge_in": s.voice_barge_in, "mic_gain_db": s.mic_gain_db,
         "mic_boost_db": s.mic_boost_db, "wake_sensitivity": s.wake_sensitivity,
@@ -137,6 +136,7 @@ mod tests {
             "profiles",
             "memory",
             "led",
+            "voice_volume",
         ] {
             assert!(patch(key, &json!(true)).is_err());
         }
