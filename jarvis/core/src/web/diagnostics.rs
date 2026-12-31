@@ -487,6 +487,93 @@ fn settings_section(s: &crate::settings::Settings) -> String {
     lines.join("\n")
 }
 
+fn safe_audit_token(s: &str) -> String {
+    if s.is_empty() {
+        "\"\"".into()
+    } else if enum_like(s) {
+        s.to_string()
+    } else {
+        format!("(текст, {} симв.)", s.chars().count())
+    }
+}
+
+pub(crate) fn settings_audit_snapshot(
+    s: &crate::settings::Settings,
+) -> std::collections::BTreeMap<String, String> {
+    const SKIP_AUDIT_KEYS: &[&str] = &[
+        "chatgpt_active",
+        "wake_profile",
+        "local_domain",
+        "double_tap_scene",
+        "ha_sound_target",
+    ];
+    let mut lines = Vec::new();
+    flat_settings(&serde_json::to_value(s).unwrap_or(Value::Null), "", 0, &mut lines);
+    let mut map = std::collections::BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(": ")
+            && !SKIP_AUDIT_KEYS.contains(&k)
+        {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map.insert("has_city".into(), (!s.city.trim().is_empty()).to_string());
+    let active_id = &s.active_profile().id;
+    for (i, p) in s.profiles.iter().enumerate() {
+        let pfx = format!("profile[{i}]");
+        map.insert(format!("{pfx}.active"), (p.id == *active_id).to_string());
+        map.insert(format!("{pfx}.engine"), safe_audit_token(&p.engine));
+        map.insert(format!("{pfx}.mode"), safe_audit_token(&p.mode));
+        map.insert(format!("{pfx}.live_model"), safe_audit_token(&p.live_model));
+        let gm: Vec<String> = p.gemini_models.iter().map(|m| safe_audit_token(m)).collect();
+        map.insert(format!("{pfx}.gemini_models"), format!("[{}]", gm.join(",")));
+        map.insert(format!("{pfx}.voice"), safe_audit_token(&p.voice));
+        map.insert(format!("{pfx}.voice_fallback"), safe_audit_token(&p.voice_fallback));
+        map.insert(format!("{pfx}.backend_model"), safe_audit_token(&p.backend_model));
+        map.insert(format!("{pfx}.effort"), safe_audit_token(&p.effort));
+        map.insert(format!("{pfx}.web_search"), p.web_search.to_string());
+        map.insert(format!("{pfx}.priority"), p.priority.to_string());
+        map.insert(format!("{pfx}.idle_s"), p.idle_s.to_string());
+        map.insert(format!("{pfx}.stt_silence_s"), p.effective_stt_silence_s().to_string());
+        map.insert(
+            format!("{pfx}.stt"),
+            format!("{}/{}", safe_audit_token(p.effective_stt_engine()), safe_audit_token(&p.stt_model)),
+        );
+        map.insert(
+            format!("{pfx}.llm"),
+            format!("{}/{}", safe_audit_token(p.effective_llm_engine()), safe_audit_token(&p.llm_model)),
+        );
+        map.insert(
+            format!("{pfx}.tts"),
+            format!("{}/{}", safe_audit_token(p.effective_tts_engine()), safe_audit_token(&p.tts_model)),
+        );
+        map.insert(format!("{pfx}.volume"), p.volume.to_string());
+        map.insert(format!("{pfx}.prompt_len"), p.prompt.chars().count().to_string());
+        map.insert(format!("{pfx}.own_city"), (!p.city.trim().is_empty()).to_string());
+        map.insert(format!("{pfx}.wake_words"), p.wake_words.len().to_string());
+    }
+    map
+}
+
+pub(crate) fn diff_settings_audit(
+    before: &crate::settings::Settings,
+    after: &crate::settings::Settings,
+) -> Vec<String> {
+    let a = settings_audit_snapshot(before);
+    let b = settings_audit_snapshot(after);
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    let mut diff = Vec::new();
+    for k in keys {
+        match (a.get(k), b.get(k)) {
+            (Some(old), Some(new)) if old != new => diff.push(format!("{k}: {old} -> {new}")),
+            (None, Some(new)) => diff.push(format!("{k}: +{new}")),
+            (Some(old), None) => diff.push(format!("{k}: -{old}")),
+            _ => {}
+        }
+    }
+    diff
+}
+
 fn short(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -1331,6 +1418,7 @@ pub async fn report(State(app): State<App>) -> Response {
         ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
+        ("settings_history (история изменений)".to_string(), crate::logkeep::settings_tail(&app.data_dir, 200)),
     ];
     let env_dir = app.data_dir.clone();
     sections.push((
@@ -1818,5 +1906,56 @@ openai: [REDACTED]"));
         assert!(report_text.contains("no_alice: true"));
         assert!(report_text.contains("[maind.log (архив — Алиса выключена)]"));
         assert!(!report_text.contains("\n[maind.log]\n"));
+    }
+
+    #[test]
+    fn settings_audit_diff_tracks_safe_knobs_and_never_leaks_secrets() {
+        let mut before = crate::settings::Settings::default();
+        before.wake_sensitivity = 3;
+        before.mic_gain_db = 0;
+        before.voice_barge_in = true;
+        before.profiles[0].idle_s = 8.0;
+        before.profiles[0].prompt = "секрет".into();
+
+        let mut after = before.clone();
+        after.wake_sensitivity = 6;
+        after.mic_gain_db = 8;
+        after.voice_barge_in = false;
+        after.chatgpt_voice_transport = crate::settings::ChatGptVoiceTransport::Tcp;
+        after.city = "Тосно".into();
+        after.openai_key = "sk-super-secret-openai-key".into();
+        after.vless = "vless://secret-uuid@198.51.100.10:443".into();
+        after.password_hash = "$2b$12$secretbcrypt".into();
+        after.yandex_token = "y0_AgAAAAsecret".into();
+        after.local_domain = "private-room-speaker".into();
+        after.profiles[0].idle_s = 5.0;
+        after.profiles[0].prompt = "новый личный промпт".into();
+
+        let diff = diff_settings_audit(&before, &after);
+        let joined = diff.join(", ");
+        assert!(diff.contains(&"wake_sensitivity: 3 -> 6".to_string()), "{joined}");
+        assert!(diff.contains(&"mic_gain_db: 0 -> 8".to_string()), "{joined}");
+        assert!(diff.contains(&"voice_barge_in: true -> false".to_string()), "{joined}");
+        assert!(diff.contains(&"chatgpt_voice_transport: auto -> tcp".to_string()), "{joined}");
+        assert!(diff.contains(&"profile[0].idle_s: 8 -> 5".to_string()), "{joined}");
+        assert!(diff.contains(&"profile[0].prompt_len: 6 -> 19".to_string()), "{joined}");
+        assert!(diff.contains(&"has_city: false -> true".to_string()), "{joined}");
+
+        for secret in [
+            "sk-super-secret",
+            "vless://",
+            "198.51.100.10",
+            "secretbcrypt",
+            "y0_AgAAAA",
+            "Тосно",
+            "новый личный промпт",
+            "private-room-speaker",
+        ] {
+            assert!(!joined.contains(secret), "secret leaked into audit diff: {secret} in {joined}");
+        }
+
+        let mut token_only = after.clone();
+        token_only.chatgpt = json!({"access": "eyJ.new.token", "refresh": "rt_secret"});
+        assert!(diff_settings_audit(&after, &token_only).is_empty());
     }
 }

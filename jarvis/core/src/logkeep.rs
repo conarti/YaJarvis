@@ -20,6 +20,8 @@ const EVERY: u64 = 300;
 const EVERY_URGENT: u64 = 60;
 const DIR: &str = "journal";
 const FILE: &str = "jarvis.log";
+const SETTINGS_FILE: &str = "settings.log";
+const SETTINGS_MAX: u64 = 64 << 10;
 
 #[derive(Default)]
 struct Keeper {
@@ -87,11 +89,10 @@ struct Journal {
 
 static JOURNAL: OnceLock<Journal> = OnceLock::new();
 
-/// Дописать в файл, сменив его, когда он заполнился. Права — только для владельца.
-fn append(dir: &Path, text: &str, max: u64) -> std::io::Result<()> {
-    let path = dir.join(FILE);
+fn append_named(dir: &Path, name: &str, text: &str, max: u64) -> std::io::Result<()> {
+    let path = dir.join(name);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() + text.len() as u64 > max) {
-        std::fs::rename(&path, dir.join(format!("{FILE}.1")))?;
+        std::fs::rename(&path, dir.join(format!("{name}.1")))?;
     }
     std::fs::create_dir_all(dir)?;
     let mut opts = std::fs::OpenOptions::new();
@@ -103,6 +104,34 @@ fn append(dir: &Path, text: &str, max: u64) -> std::io::Result<()> {
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     opts.open(&path)?.write_all(text.as_bytes())
+}
+
+/// Дописать в файл, сменив его, когда он заполнился. Права — только для владельца.
+fn append(dir: &Path, text: &str, max: u64) -> std::io::Result<()> {
+    append_named(dir, FILE, text, max)
+}
+
+/* Пишем на диск только после запуска logkeep, чтобы не пересоздать journal/ во время очистки перед передачей колонки. */
+pub fn record_settings_change(changes: &[String]) {
+    if changes.is_empty() {
+        return;
+    }
+    let summary = changes.join(", ");
+    log::info!("настройки изменены: {summary}");
+    if let Some(journal) = JOURNAL.get() {
+        let _order = journal.writing.lock().ok();
+        let line = format!("{} {summary}\n", crate::jlog::stamp());
+        let _ = append_named(&journal.dir, SETTINGS_FILE, &clean(&line, &[], &[]), SETTINGS_MAX);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn record_settings_change_in(data_dir: &Path, stamp: &str, changes: &[String]) {
+    if changes.is_empty() {
+        return;
+    }
+    let line = format!("{stamp} {}\n", changes.join(", "));
+    let _ = append_named(&data_dir.join(DIR), SETTINGS_FILE, &clean(&line, &[], &[]), SETTINGS_MAX);
 }
 
 fn clean(text: &str, secrets: &[String], words: &[String]) -> String {
@@ -231,10 +260,14 @@ pub(crate) fn known_secrets(data_dir: &Path) -> (Vec<String>, Vec<String>) {
     (secrets, private_words(&settings))
 }
 
-fn saved(data_dir: &Path) -> String {
+fn saved_named(data_dir: &Path, name: &str) -> String {
     let dir = data_dir.join(DIR);
-    let read = |name: String| std::fs::read(dir.join(name)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    read(format!("{FILE}.1")) + &read(FILE.into())
+    let read = |file: String| std::fs::read(dir.join(file)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    read(format!("{name}.1")) + &read(name.into())
+}
+
+fn saved(data_dir: &Path) -> String {
+    saved_named(data_dir, FILE)
 }
 
 /// Последние строки сохранённого журнала для отчёта диагностики.
@@ -243,6 +276,15 @@ pub fn tail(data_dir: &Path, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
     if all.is_empty() {
         return "(пусто)".into();
+    }
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+pub fn settings_tail(data_dir: &Path, lines: usize) -> String {
+    let text = saved_named(data_dir, SETTINGS_FILE);
+    let all: Vec<&str> = text.lines().collect();
+    if all.is_empty() {
+        return "(изменений ещё не записано)".into();
     }
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -257,7 +299,8 @@ pub fn export(data_dir: &Path, runtime_log: &Path) -> String {
     let current = read(Path::new(&rotated)) + &read(runtime_log);
     let previous = read(&data_dir.join("jarvisd.prev.log"));
     let mut out = format!(
-        "==== журнал jarvisd, формат jarvis-logs-export-v1 ====\n==== сохранённый журнал ====\n{}\n==== перед последней остановкой ====\n{previous}\n==== текущий запуск ====\n{current}",
+        "==== журнал jarvisd, формат jarvis-logs-export-v1 ====\n==== история настроек ====\n{}\n==== сохранённый журнал ====\n{}\n==== перед последней остановкой ====\n{previous}\n==== текущий запуск ====\n{current}",
+        settings_tail(data_dir, 200),
         saved(data_dir)
     );
     out = clean(&out, &secrets, &words);
@@ -359,5 +402,31 @@ mod tests {
         assert!(out.contains("yandex-music обычный текст"));
         assert!(out.contains("jarvis-logs-export-v1"), "метка формата для скриптов выгрузки");
         assert!(tail(&data, 10).contains("старое"));
+    }
+
+    #[test]
+    fn settings_history_persists_and_shows_in_export() {
+        let data = folder("settings-history");
+        assert_eq!(settings_tail(&data, 20), "(изменений ещё не записано)");
+        record_settings_change_in(
+            &data,
+            "2026/12/31 12:50:00",
+            &["wake_sensitivity: 3 -> 6".into(), "chatgpt_voice_transport: auto -> tcp".into()],
+        );
+        let history = settings_tail(&data, 20);
+        assert_eq!(
+            history,
+            "2026/12/31 12:50:00 wake_sensitivity: 3 -> 6, chatgpt_voice_transport: auto -> tcp"
+        );
+        let log = data.join("run.log");
+        std::fs::write(&log, "ok\n").unwrap();
+        let out = export(&data, &log);
+        assert!(out.contains("==== история настроек ====\n2026/12/31 12:50:00 wake_sensitivity: 3 -> 6"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(data.join(DIR).join(SETTINGS_FILE)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
     }
 }

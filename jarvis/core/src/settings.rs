@@ -2109,9 +2109,13 @@ impl Store {
         if *writes>0{return Err(io::Error::new(io::ErrorKind::WouldBlock,"Настройки временно закрыты для обновления Stable").into());}
         let mut next = g.clone();
         f(&mut next)?;
+        let changes = crate::web::diagnostics::diff_settings_audit(&g, &next);
         self.save_unchecked(&next)?;
         self.hot.sync(&next);
         *g = next;
+        drop(writes);
+        drop(g);
+        crate::logkeep::record_settings_change(&changes);
         Ok(())
     }
 

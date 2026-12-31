@@ -18,6 +18,11 @@ pub fn set_timezone(name: &str) {
     }
 }
 
+pub fn stamp() -> String {
+    let now = jiff::Timestamp::now().to_zoned(tz().read().unwrap().clone());
+    now.strftime("%Y/%m/%d %H:%M:%S").to_string()
+}
+
 struct Logger;
 
 impl log::Log for Logger {
@@ -29,8 +34,7 @@ impl log::Log for Logger {
         if !self.enabled(r.metadata()) {
             return;
         }
-        let now = jiff::Timestamp::now().to_zoned(tz().read().unwrap().clone());
-        let line = format!("{} {}\n", now.strftime("%Y/%m/%d %H:%M:%S"), r.args());
+        let line = format!("{} {}\n", stamp(), r.args());
         let _ = std::io::stderr().lock().write_all(line.as_bytes());
         crate::logkeep::push(r.level(), &line);
     }
