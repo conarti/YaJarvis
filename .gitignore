@@ -45,3 +45,4 @@ jarvis/target/
 
 # Local output of scripts/verify
 verify-evidence/
+scripts/verify/voice-set/
