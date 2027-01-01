@@ -39,6 +39,7 @@ struct St {
     err: String,
     cleared: bool,
     removed: bool,
+    generation: u64,
 }
 
 pub struct Proxy {
@@ -104,6 +105,10 @@ impl Proxy {
     /// Плагин VPN удалён, сервисы ходят напрямую.
     pub fn removed(&self) -> bool {
         self.st.read().unwrap().removed
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.st.read().unwrap().generation
     }
 
     pub fn status(&self) -> (Option<Value>, String) {
@@ -179,12 +184,22 @@ impl Proxy {
                 },
             }
         };
-        let mut st = self.st.write().unwrap();
-        st.link = link;
-        st.tun = tun;
-        st.err = err;
-        st.cleared = cleared;
-        st.removed = removed;
+        let changed = {
+            let mut st = self.st.write().unwrap();
+            let changed = st.link != link || st.tun != tun;
+            if changed {
+                st.generation = st.generation.wrapping_add(1);
+            }
+            st.link = link;
+            st.tun = tun;
+            st.err = err;
+            st.cleared = cleared;
+            st.removed = removed;
+            changed
+        };
+        if changed {
+            host.vpn_changed.notify_waiters();
+        }
     }
 
     pub async fn run(self: Arc<Self>, host: Arc<Host>) {

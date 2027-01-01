@@ -661,7 +661,8 @@ fn handoff_initial_audio(
     // Отклик уже прозвучал: имя модели нужно, только если вместе с ним попало начало команды.
     // Иначе она слышит одно «Джарвис» и отвечает «Слушаю» поверх отклика.
     let opening = &st.hold[..st.hold.len().min(RATE * wake_reply::FOLLOW_ON_GAP.as_millis() as usize / 1000)];
-    let play_reply = has_candidate_reply && !(heard_input && wake_reply::continues(preroll, opening));
+    let joined = heard_input && wake_reply::continues(preroll, opening);
+    let play_reply = has_candidate_reply && !joined;
 
     // Если играем локальный отклик («Да?», «Слушаю.»), не пересылаем старый preroll с самим
     // словом активации, но ВСЕ накопленные после активации кадры из st.hold обязательно отдаём модели.
@@ -670,8 +671,14 @@ fn handoff_initial_audio(
     } else {
         let before = match engine {
             "gemini" => preroll.len().saturating_sub(st.in_phrase.unwrap_or_else(|| wake_word_tail(preroll))),
-            "chatgpt" | "classic" if !heard_input => preroll.len().saturating_sub(RATE / 4),
-            "chatgpt" | "classic" => preroll.len().saturating_sub(wake_word_tail(preroll)),
+            "chatgpt" => match st.in_phrase {
+                Some(n) => preroll.len().saturating_sub(n),
+                None if joined => preroll.len().saturating_sub(wake_word_tail(preroll)),
+                None if st.first_whisper.is_some() => preroll.len().saturating_sub(RATE / 4),
+                None => preroll.len(),
+            },
+            "classic" if !heard_input => preroll.len().saturating_sub(RATE / 4),
+            "classic" => preroll.len().saturating_sub(wake_word_tail(preroll)),
             _ => 0,
         };
         &preroll[before..]
@@ -5750,6 +5757,9 @@ impl Engine {
             if by_word {
                 self.wait_for_local_turn(opening_at);
                 self.wait_for_local_phrase(opening_at);
+                if !reply_played && !in_phrase && !whispered && p.engine == "chatgpt" {
+                    self.quiet_after_wake(opening_at, wake_reply::FOLLOW_ON_GAP, &preroll);
+                }
             }
             if cancelled() {
                 x.close();
@@ -9367,7 +9377,7 @@ mod tests {
         let now = std::time::Instant::now();
         let preroll = vec![500i16; super::RATE];
         for cleaned in [true, false] {
-            let mut st = super::St { holding: true, hold: vec![900; 5120], ..Default::default() };
+            let mut st = super::St { holding: true, in_phrase: Some(super::RATE / 4), hold: vec![900; 5120], ..Default::default() };
             if cleaned {
                 st.preroll_clean = vec![5; super::RATE - 100];
                 st.hold_clean = vec![9; 5120 - 512]; // последний пакет Миди (32 мс) ещё чистится
@@ -9407,7 +9417,7 @@ mod tests {
 
         for (engine, expected_preroll) in [
             ("classic", super::RATE / 4),
-            ("chatgpt", super::RATE / 4),
+            ("chatgpt", 0),
             ("gemini", super::RATE * 3 / 2),
             ("openai", preroll.len()),
         ] {

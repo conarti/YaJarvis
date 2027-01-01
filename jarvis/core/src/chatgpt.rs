@@ -641,13 +641,15 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
 pub async fn warm_loop(host: Arc<Host>, store: crate::settings::Store) {
     tokio::time::sleep(Duration::from_secs(5)).await; // плагины ещё запускаются
     loop {
-        if !store.is_night()
-            && store.with(|s| s.profiles.iter().any(|p| p.engine == "chatgpt") && signed_in(&s.chatgpt))
+        if store.with(|s| s.profiles.iter().any(|p| p.engine == "chatgpt") && signed_in(&s.chatgpt))
             && let Ok(n) = host.provider("chatgpt")
         {
             let _ = n.request("voice.warm", Value::Null, Duration::from_secs(5)).await;
         }
-        tokio::time::sleep(Duration::from_secs(25)).await;
+        tokio::select! {
+            _ = host.vpn_changed.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(25)) => {}
+        }
     }
 }
 

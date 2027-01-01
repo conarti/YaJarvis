@@ -554,8 +554,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             } else {
                 assert_eq!(body["session"]["delegation"]["type"], "client");
                 assert_eq!(body["session"]["instructions"], "You are Jarvis");
-                assert_eq!(body["session"]["initial_items"][0]["role"],"developer");
-                assert_eq!(body["session"]["initial_items"][0]["content"][0]["text"], "You are Jarvis");
+                assert!(body["session"].get("initial_items").is_none());
                 assert_eq!(body["session"]["model"], model);
                 assert_eq!(body["session"]["audio"]["output"]["voice"], "aube");
             }

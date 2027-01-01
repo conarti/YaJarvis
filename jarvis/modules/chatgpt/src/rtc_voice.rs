@@ -692,7 +692,6 @@ async fn connect_rtc_call(
             "instructions": instructions,
             "audio": {"output": {"voice": voice}},
             "delegation": {"type": "client"},
-            "initial_items": [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}]
         });
         post(&provider.call_url)
             .header("OpenAI-Alpha", "quicksilver=v2")

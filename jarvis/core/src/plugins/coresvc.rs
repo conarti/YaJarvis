@@ -178,6 +178,9 @@ impl CoreServices {
                     if transport != crate::settings::ChatGptVoiceTransport::Auto {
                         network["voice_transport"] = json!(transport);
                     }
+                    if network.get("socks").is_some() {
+                        network["generation"] = json!(self.proxy.generation());
+                    }
                 }
                 Ok(network)
             }

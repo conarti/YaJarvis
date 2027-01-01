@@ -85,11 +85,18 @@ impl ChatGpt {
                     let network=(self.services)("network".into(),json!({})).await?;
                     if network["error"].as_str().is_none() {
                         let client=self.client_for(&network)?;
-                        let url=reqwest::Url::parse(&self.call_url).map_err(|_|"Неверный адрес звонка ChatGPT")?;
+                        let mut url=reqwest::Url::parse(&self.call_url).map_err(|_|"Неверный адрес звонка ChatGPT")?;
+                        let warm=if url.host_str()==Some("chatgpt.com"){
+                            url.set_path("/cdn-cgi/trace");
+                            url.set_query(None);
+                            client.get(url)
+                        }else{
+                            client.head(url)
+                        };
                         // Reuse DNS, SOCKS, H2 TLS, access token and a local WebRTC PeerConnection without opening an OpenAI call.
                         let _=tokio::join!(
                             self.token_with_margin(900),
-                            async{if let Ok(response)=client.head(url).timeout(Duration::from_secs(4)).send().await{let _=response.bytes().await;}},
+                            async{if let Ok(response)=warm.timeout(Duration::from_secs(4)).send().await{let _=response.bytes().await;}},
                             self.ensure_standby(&network),
                         );
                     }
@@ -278,11 +285,14 @@ fn client(network:&Value)->Result<reqwest::Client,String>{
     let mut builder=reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .user_agent("codex_cli_rs")
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .tcp_keepalive(Some(Duration::from_secs(20)))
-        .pool_idle_timeout(Some(Duration::from_secs(120)))
+        .pool_idle_timeout(Some(Duration::from_secs(300)))
         .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true);
     if let Some(socks)=network["socks"].as_str(){let addr:SocketAddr=socks.parse().map_err(|_|"Неверный SOCKS VPN")?;let user=network["user"].as_str().unwrap_or("");let pass=network["pass"].as_str().unwrap_or("");if !addr.ip().is_loopback()||addr.port()==0||user.is_empty()||pass.is_empty(){return Err("Неверный SOCKS VPN".into());}builder=builder.proxy(reqwest::Proxy::all(format!("socks5h://{socks}")).map_err(|_|"Неверный SOCKS VPN")?.basic_auth(user,pass));}
     builder.build().map_err(|_|"Не создать клиент ChatGPT".into())
