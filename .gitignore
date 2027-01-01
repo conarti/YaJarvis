@@ -42,3 +42,6 @@ jarvis/target/
 /.buildkit/
 /dist/
 /integrations/pc-control/windows/config.json
+
+# Local output of scripts/verify
+verify-evidence/
