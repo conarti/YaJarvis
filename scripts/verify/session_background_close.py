@@ -7,7 +7,7 @@ Scenario on the Mini only:
              (one WAV, no pause between background and wake).
 
 Criterion (CEO): the conversation must close no later than --limit seconds
-(default 30) after the LAST model reply. The reference point is the end of the
+(default 35) after the LAST model reply. The reference point is the end of the
 last reply audio when the log shows it (AEC ref_rms falling back to 0 after the
 last «отвечаю голосом» / «первый голос»); otherwise the last reply-start line.
 If there was no model reply at all, the reference point is «разговор готов».
