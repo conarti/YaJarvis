@@ -6273,7 +6273,7 @@ impl Engine {
             let (_, model_text) = x.dialog().spoken();
             let model_busy = speaking
                 || whispering
-                || delegations > 0
+                || x.dialog().delegations() > 0
                 || x.dialog().awaiting_tool_reply()
                 || deferred.rendering()
                 || deferred.delivery_grace();
