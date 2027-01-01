@@ -1288,3 +1288,33 @@ async fn dot_call_uses_tbo_owner_account_and_codex_headers() {
         remote.close().await.unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn forward_audio_drops_queued_frames_from_interrupted_turn() {
+    let seen = Arc::new(Mutex::new(Vec::<i16>::new()));
+    let seen_cb = seen.clone();
+    let services: Callback = Arc::new(move |method, params| {
+        let seen_cb = seen_cb.clone();
+        Box::pin(async move {
+            if method == "voice.event" && params["kind"] == "audio" {
+                let raw = B64.decode(params["value"].as_str().unwrap()).unwrap();
+                let first = i16::from_le_bytes([raw[0], raw[1]]);
+                seen_cb.lock().unwrap().push(first);
+            }
+            Ok(json!(true))
+        })
+    });
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(0u64);
+    let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(16);
+
+    audio_tx.send((0, vec![1_111; 960])).await.unwrap();
+    audio_tx.send((0, vec![1_222; 960])).await.unwrap();
+    interrupt_tx.send_replace(1);
+    audio_tx.send((1, vec![2_333; 960])).await.unwrap();
+    drop(audio_tx);
+
+    super::forward_audio(services, "call-1".into(), stop_rx, interrupt_rx, audio_rx).await;
+    assert_eq!(*seen.lock().unwrap(), vec![2_333], "stale pre-interrupt PCM frames must be dropped");
+}
+

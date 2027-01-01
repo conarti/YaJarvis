@@ -23,7 +23,7 @@ pub const CHATGPT_VOICES: &[&str] = &[
     "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
     "miko", "sonna", "rio", "viola", "tinta",
 ];
-pub struct RtcVoice {dot:Mutex<Option<dot::Call>>,is_dot:bool,pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
+pub struct RtcVoice {dot:Mutex<Option<dot::Call>>,is_dot:bool,pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,interrupt:tokio::sync::watch::Sender<u64>,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
 struct Guard(Option<Arc<dyn PeerConnection>>);
 impl Drop for Guard{fn drop(&mut self){if let Some(pc)=self.0.take() && let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 struct StandbyInner{
@@ -37,6 +37,7 @@ struct StandbyInner{
     handler:Arc<Handler>,
     ice_rx:tokio::sync::watch::Receiver<bool>,
     conn_rx:tokio::sync::watch::Receiver<u8>,
+    interrupt:tokio::sync::watch::Sender<u64>,
     stop:tokio::sync::watch::Sender<bool>,
     stop_rx:tokio::sync::watch::Receiver<bool>,
     created:Instant,
@@ -90,8 +91,9 @@ impl StandbyPeer{
         let (stop,stop_rx)=tokio::sync::watch::channel(false);
         let (ice_tx,ice_rx)=tokio::sync::watch::channel(false);
         let (conn_tx,conn_rx)=tokio::sync::watch::channel(0u8);
+        let (interrupt,interrupt_rx)=tokio::sync::watch::channel(0u64);
         let gathered=Arc::new(tokio::sync::Notify::new());
-        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),ice_tx,conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
+        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),interrupt:interrupt_rx,ice_tx,conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
         // The proxied TCP stream's local endpoint is loopback. Advertise the same
         // IP for ICE active candidates; NoAccept still prevents incoming direct traffic.
         let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(if udp_only { vec![] } else { vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }] }).build().await.map_err(|e|e.to_string())?);
@@ -105,7 +107,7 @@ impl StandbyPeer{
         let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;
         let offer=pc.local_description().await.ok_or("Нет предложения SDP")?.sdp;
         guard.0.take();
-        Ok(Self(Some(StandbyInner{network,runtime,tcp_only,pc,track,dc,offer,handler,ice_rx,conn_rx,stop,stop_rx,created:Instant::now()})))
+        Ok(Self(Some(StandbyInner{network,runtime,tcp_only,pc,track,dc,offer,handler,ice_rx,conn_rx,interrupt,stop,stop_rx,created:Instant::now()})))
     }
     pub async fn close(mut self){
         if let Some(inner)=self.0.take(){
@@ -329,10 +331,15 @@ async fn forward_audio(
     services: Callback,
     id: String,
     mut stop: tokio::sync::watch::Receiver<bool>,
-    mut audio: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    mut interrupt: tokio::sync::watch::Receiver<u64>,
+    mut audio: tokio::sync::mpsc::Receiver<(u64, Vec<i16>)>,
 ) {
     let mut last_heard = None::<Instant>;
-    while let Some(pcm) = audio.recv().await {
+    while let Some((seq, pcm)) = audio.recv().await {
+        if seq != *interrupt.borrow_and_update() {
+            if *stop.borrow() { break; }
+            continue;
+        }
         // Avoid spending another IPC roundtrip on queued digital silence
         // after a scheduler stall. Keep a little headroom and all speech.
         if audio.len() >= 4 && pcm.iter().all(|v| v.unsigned_abs() < 96) {
@@ -353,11 +360,12 @@ async fn forward_audio(
         tokio::select! {
             biased;
             _ = stop.changed() => break,
+            _ = interrupt.changed() => {}
             _ = send => {}
         }
     }
 }
-struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,ice_tx:tokio::sync::watch::Sender<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
+struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,interrupt:tokio::sync::watch::Receiver<u64>,ice_tx:tokio::sync::watch::Sender<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
 impl Handler {
     fn claim(&self, id: String) { *self.id.lock().unwrap() = Some(id); }
     fn current_id(&self) -> Option<String> { self.id.lock().unwrap().clone() }
@@ -389,9 +397,9 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_track(&self,track:Arc<dyn TrackRemote>){
         if track.kind().await!=RtpCodecKind::Audio || self.track.swap(true,Ordering::SeqCst){return;}
         let Some(id)=self.current_id() else {return;};
-        let services=self.services.clone();let mut stop=self.stop.clone();let meter=self.meter.lock().unwrap().clone();
+        let services=self.services.clone();let mut stop=self.stop.clone();let mut interrupt=self.interrupt.clone();let meter=self.meter.lock().unwrap().clone();
         let (audio, receiver) = tokio::sync::mpsc::channel(16);
-        tokio::spawn(forward_audio(services.clone(), id.clone(), stop.clone(), receiver));
+        tokio::spawn(forward_audio(services.clone(), id.clone(), stop.clone(), interrupt.clone(), receiver));
         tokio::spawn(async move {
             let mut decoder=match opus::Decoder::new(){Ok(d)=>d,Err(e)=>{emit(&services,&id,"error",e.into()).await;return;}};
             let mut packets=BTreeMap::<u16,Vec<u8>>::new();let mut expected=None;let mut due=None;let mut last=Instant::now();let mut frame=960;
@@ -407,6 +415,12 @@ impl PeerConnectionEventHandler for Handler {
             loop {tokio::select!{
                 biased;
                 _=stop.changed()=>break,
+                _=interrupt.changed()=>{
+                    packets.clear();
+                    expected=None;
+                    due=None;
+                    rebuffering=true;
+                },
                 event=track.poll()=>match event{
                     Some(TrackRemoteEvent::OnRtpPacket(packet))=>{
                         let sequence=packet.header.sequence_number;
@@ -503,7 +517,7 @@ impl PeerConnectionEventHandler for Handler {
                         due = Some(now);
                         continue;
                     }
-                    if audio.try_send(pcm).is_err() {
+                    if audio.try_send((*interrupt.borrow(), pcm)).is_err() {
                         if audio.is_closed() { break; }
                         dropped += 1;
                     }
@@ -548,6 +562,7 @@ struct ConnectedRtc {
     guard: Guard,
     t_dtls: Duration,
     attach_rx: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    interrupt: tokio::sync::watch::Sender<u64>,
     stop: tokio::sync::watch::Sender<bool>,
     receiver: tokio::sync::watch::Receiver<bool>,
 }
@@ -660,6 +675,7 @@ async fn connect_rtc_call(
         handler,
         mut ice_rx,
         mut conn_rx,
+        interrupt,
         stop,
         stop_rx: receiver,
         ..
@@ -864,6 +880,7 @@ async fn connect_rtc_call(
         guard,
         t_dtls,
         attach_rx,
+        interrupt,
         stop,
         receiver,
     })
@@ -1198,6 +1215,8 @@ impl RtcVoice {
         let pc = conn.pc;
         let track = conn.track;
         let dc = conn.dc;
+        let interrupt = conn.interrupt;
+        let event_interrupt = interrupt.clone();
         let receiver = conn.receiver;
         let ssrc = AUDIO_SSRC;
         let is_dot = conn.dot.is_some();
@@ -1264,7 +1283,16 @@ impl RtcVoice {
                                     emit(&services,&event_id,"model",model.into()).await;
                                 }
                             },
-                            "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
+                            "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>{
+                                event_interrupt.send_modify(|n| *n = n.wrapping_add(1));
+                                emit(&services,&event_id,"speech_started",Value::Null).await;
+                            },
+                            "turn.done" if event["turn"]["role"]=="assistant"=>{
+                                emit(&services,&event_id,"turn_done",Value::Null).await;
+                            },
+                            "response.done"|"response.cancelled"|"response.audio.done"|"output_audio_buffer.cleared"=>{
+                                emit(&services,&event_id,"turn_done",Value::Null).await;
+                            },
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{
                                 if is_dot { continue; }
@@ -1318,7 +1346,10 @@ impl RtcVoice {
             });
         }
         conn.guard.0.take();
-        Ok(Arc::new(Self{dot:Mutex::new(dot),is_dot,id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
+        Ok(Arc::new(Self{dot:Mutex::new(dot),is_dot,id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),interrupt,stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
+    }
+    pub fn interrupt(&self){
+        self.interrupt.send_modify(|n| *n = n.wrapping_add(1));
     }
     pub fn feed(&self,data:&str)->Result<(),String>{
         if data.len()>256*1024{return Err("Слишком большой кадр микрофона".into());}let bytes=B64.decode(data).map_err(|_|"Неверный PCM")?;if bytes.len()%2!=0{return Err("Неверный PCM".into());}

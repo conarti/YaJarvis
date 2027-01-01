@@ -1083,6 +1083,12 @@ pub fn loud(pcm: &[i16]) -> bool {
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 
+/// Непрерывный WebRTC-поток (`write_rtc`) держит `aplay` открытым на нулевых кадрах между репликами.
+/// Считаем динамик говорящим только пока идёт реплика/удержание или в референсе есть реальный звук.
+fn voice_sounding(muted_input: bool, playing_voice: bool, active_stream: bool, render_chunk: &[i16]) -> bool {
+    muted_input || playing_voice && (active_stream || peak(render_chunk) > 60.0)
+}
+
 /// Открыть плеер под новую реплику. Если посреди разговора сменили колонку, реплика идёт уже на неё:
 /// в отключённую ушло бы начало ответа.
 pub(crate) fn resume_output(player: &Player, session: &dyn Session, loud: bool, speaking: bool) -> Result<(), &'static str> {
@@ -2295,7 +2301,7 @@ impl Engine {
                     } else {
                         crate::audio::multi().take(raw.len())
                     }.unzip();
-                    let (live, busy, muted_input, holding, before_wake, reply_ready) = {
+                    let (live, busy, muted_input, holding, before_wake, reply_ready, reply_active) = {
                         let mut st = e.st.lock().unwrap();
                         // Не передавать собственный вопрос и хвост эха даже локальному
                         // распознавателю команд. Аппаратные кнопки работают независимо.
@@ -2330,7 +2336,8 @@ impl Engine {
                         let now = Instant::now();
                         let playback = st.echo.muted(now);
                         let reply_ready = reply_settled(st.playback_started_at, st.playback_ends_at, now);
-                        (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready)
+                        let reply_active = st.playback_started_at.is_some();
+                        (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready, reply_active)
                     };
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
@@ -2356,7 +2363,7 @@ impl Engine {
                         });
                         vp.set_echo_probe(e.voice_barge_in());
                         let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
-                        playing_voice = is_playing;
+                        playing_voice = voice_sounding(muted_input, is_playing, holding || reply_active, &render_chunk);
                         if rgen != last_render_gen {
                             vp.reset_playback();
                             last_render_gen = rgen;
@@ -2528,7 +2535,7 @@ impl Engine {
                     use crate::wake::WakeCondition;
                     let condition = (training_enabled && ready && enabled && (!busy || live.is_some()))
                         .then(|| {
-                            if e.player.playing() || e.saying.load(Ordering::Relaxed) {
+                            if playing_voice || muted_input || (live.is_none() && e.player.playing()) || e.saying.load(Ordering::Relaxed) {
                                 WakeCondition::Reply
                             } else if e.music_playing() || e.music.phone.audio_streaming() {
                                 WakeCondition::Music
@@ -2916,6 +2923,8 @@ impl Engine {
                                 e.interrupt(&live, wake_prob);
                             } else if !e.player.playing() && !recent && wake_prob >= WAKE_INTERRUPT_MIN_PROB {
                                 det.reset();
+                                own_voice.forget();
+                                e.own_voice.excuse(now);
                                 let ring = e.st.lock().unwrap().ring.make_contiguous().to_vec();
                                 e.repeat_wake_identify(&live, "слово".into(), h.phrase.clone(), wake_prob, target_id.clone(), ring);
                             }
@@ -3072,6 +3081,7 @@ impl Engine {
             ) {
                 self.interrupt(&live, wake_prob);
             } else if !self.player.playing() && !recent {
+                self.own_voice.excuse(Instant::now());
                 let ring = self.st.lock().unwrap().ring.make_contiguous().to_vec();
                 self.repeat_wake_identify(&live, source.into(), phrase.into(), wake_prob, resolved_target.clone(), ring);
             }
@@ -7927,6 +7937,7 @@ impl Engine {
         let mut st = self.st.lock().unwrap();
         st.echo.stopped(Instant::now());
         st.playback_started_at = None;
+        st.playback_ends_at = None;
         drop(st);
         self.leds.set(Mode::Listening);
     }
@@ -9957,6 +9968,15 @@ mod tests {
         assert!(!super::reply_settled(Some(t), end, t + Duration::from_millis(200)));
         assert!(super::reply_settled(Some(t), end, t + Duration::from_secs(1)));
         assert!(!super::reply_settled(Some(t), end, t + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn continuous_silent_rtc_player_does_not_keep_playback_active_between_turns() {
+        assert!(!super::voice_sounding(false, true, false, &[0; 320]), "idle RTC silence must not trigger barge-in mode");
+        assert!(!super::voice_sounding(false, true, false, &[12; 320]));
+        assert!(super::voice_sounding(true, true, false, &[0; 320]), "echo tail keeps playback active");
+        assert!(super::voice_sounding(false, true, true, &[0; 320]), "inter-word pause inside an active reply stays active");
+        assert!(super::voice_sounding(false, true, false, &[250; 320]), "non-silent direct render stays active");
     }
 
     #[test]

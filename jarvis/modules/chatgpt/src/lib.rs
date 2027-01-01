@@ -136,6 +136,7 @@ impl ChatGpt {
                 self.voices.lock().unwrap().insert(voice.id.clone(),voice);Ok::<Value,String>(json!({"rate":48000,"requested_model":model}))
             }).await,
             "voice.feed"=>{let voice=self.voice(&params)?;voice.feed(params["pcm"].as_str().ok_or("Нет PCM")?)?;Ok(Value::Null)},
+            "voice.interrupt"=>{if let Ok(voice)=self.voice(&params){voice.interrupt();}Ok(Value::Null)},
             "voice.say"=>{self.voice(&params)?.say(params["text"].as_str().unwrap_or("")).await?;Ok(Value::Null)},
             "voice.close"=>{let voice=self.voices.lock().unwrap().remove(params["id"].as_str().unwrap_or(""));if let Some(voice)=voice{voice.close().await;}Ok(Value::Null)},
             _=>Err(format!("ChatGPT: метод {method} не поддерживается")),

@@ -503,6 +503,10 @@ impl Dialog {
         }
     }
 
+    pub(crate) fn resume_muted_input(&self, now: Instant) {
+        Self::resume_after_input(&mut self.st.lock().unwrap(), now);
+    }
+
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
         let mut st = self.st.lock().unwrap();

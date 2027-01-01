@@ -30,7 +30,23 @@ const FEED_MAX: usize = 3200;
 /// Пределы усиления тихого микрофона. Выше 10 шум комнаты перерастает порог тишины в MicClock,
 /// и очередь после подключения не догоняется. Во время ответа меньше, чтобы не поднять остаток эха.
 const MIC_GAIN_MAX: f32 = 10.0;
-const MIC_GAIN_OVER_REPLY: f32 = 3.0;
+/// Пока колонка говорит, эхо подавляет аппаратный VQE (`cucumber`/`pickle`) + AEC3, а сомнительные
+/// обрывки без детектора речи человека уходят через `feed_over_reply_unboosted` (1x). Умеренный потолок
+/// позволяет серверному VAD OpenAI услышать уже первый слог перебивания до срабатывания `speech_onset`.
+const MIC_GAIN_OVER_REPLY: f32 = 6.0;
+/// Цифровая тишина непрерывного RTP-трека ChatGPT между репликами (48 кГц).
+const RTC_SILENCE_PEAK: u16 = 120;
+const STREAMING_IDLE_SILENCE_FRAMES: u16 = 25;
+const DISCARD_ACK_SILENCE_FRAMES: u16 = 2;
+const DISCARD_MAX_SILENCE_FRAMES: u16 = 250;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReplyAudio {
+    #[default]
+    Idle,
+    Streaming { quiet_frames: u16 },
+    Discarding { server_ack: bool, quiet_frames: u16 },
+}
 fn unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -129,6 +145,7 @@ pub struct ChatGptSession {
     started: Mutex<Option<Receiver<Result<(), String>>>>,
     cancelled: AtomicBool,
     interrupted: AtomicBool,
+    reply_audio: Mutex<ReplyAudio>,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     created:Instant,
@@ -211,6 +228,7 @@ impl ChatGptSession {
             started: Mutex::new(Some(srx)),
             cancelled: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
+            reply_audio: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
@@ -357,6 +375,14 @@ impl ChatGptSession {
             return;
         }
         let gain = self.mic_level.lock().unwrap().gain("ChatGPT", pcm).min(max_gain);
+        self.queue_with_gain(pcm, gain);
+    }
+
+    fn queue_with_gain(&self, pcm: &[i16], gain: f32) {
+        if self.prompt_revoked() {
+            self.pending.lock().unwrap().clear();
+            return;
+        }
         let raised;
         let pcm = if gain > 1.0 {
             raised = crate::cloud_voice::louder(pcm, gain);
@@ -374,6 +400,26 @@ impl ChatGptSession {
         queue_mic(&mut pending, pcm);
         let dropped = pcm.len() - (pending.len() - previous);
         if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+    }
+
+    fn notify_interrupt(&self) {
+        if let Some(n) = self.provider.lock().unwrap().clone() {
+            let id = self.id.clone();
+            self.rt.spawn(async move {
+                let _ = n.notify("voice.interrupt", json!({"id": id})).await;
+            });
+        }
+    }
+
+    fn ack_reply_discard(&self) {
+        let mut state = self.reply_audio.lock().unwrap();
+        if let ReplyAudio::Discarding { quiet_frames, .. } = *state {
+            *state = if quiet_frames >= DISCARD_ACK_SILENCE_FRAMES {
+                ReplyAudio::Idle
+            } else {
+                ReplyAudio::Discarding { server_ack: true, quiet_frames }
+            };
+        }
     }
 
     fn finish(&self) {
@@ -419,14 +465,50 @@ impl Session for ChatGptSession {
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
+    fn needs_settled_playback(&self) -> bool {
+        true
+    }
+    fn speech_onset(&self) {
+        let mut state = self.reply_audio.lock().unwrap();
+        match *state {
+            ReplyAudio::Streaming { .. } => {
+                *state = ReplyAudio::Discarding { server_ack: false, quiet_frames: 0 };
+                log::info!("ChatGPT: локальное перебивание во время генерации ответа");
+            }
+            // Сервер уже закончил реплику, но хвост звука ещё доигрывает в плеере.
+            ReplyAudio::Idle if self.dialog.is_turn_complete() || self.first_audio.load(Ordering::Acquire) => {}
+            _ => return,
+        }
+        drop(state);
+        self.interrupted.store(true, Ordering::SeqCst);
+        self.notify_interrupt();
+    }
+    fn speech_onset_over_music(&self) {
+        if *self.reply_audio.lock().unwrap() == ReplyAudio::Idle
+            && (self.dialog.is_turn_complete() || self.first_audio.load(Ordering::Acquire))
+        {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
+    }
+    fn wake_interrupt(&self) {
+        self.dialog.mute();
+        self.speech_onset();
+    }
     fn feed(&self, pcm: &[i16]) {
         self.queue(pcm, MIC_GAIN_MAX);
     }
     fn feed_over_reply(&self, pcm: &[i16]) {
-        self.queue(pcm, MIC_GAIN_OVER_REPLY);
+        // Громкость здесь не мерим: в звуке может быть остаток нашего же ответа.
+        self.queue_with_gain(pcm, self.mic_gain().unwrap_or(1.0).min(MIC_GAIN_OVER_REPLY));
+    }
+    fn feed_over_reply_unboosted(&self, pcm: &[i16]) {
+        self.queue_with_gain(pcm, 1.0);
     }
     fn calibrate_mic(&self, wake: &[i16]) {
         self.mic_level.lock().unwrap().gain("ChatGPT", wake);
+    }
+    fn mic_gain(&self) -> Option<f32> {
+        self.mic_level.lock().unwrap().known()
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.out_rx.lock().unwrap().take()
@@ -449,6 +531,7 @@ impl Session for ChatGptSession {
             return Err("Команды недоступны в разговоре плагина с инструкциями".into());
         }
         let n = self.provider.lock().unwrap().clone().ok_or("ChatGPT not ready")?;
+        *self.reply_audio.lock().unwrap() = ReplyAudio::Idle;
         let p = json!({"id": self.id, "text": text});
         self.rt.block_on(async move { n.request("voice.say", p, Duration::from_secs(20)).await }).map(|_| ())
     }
@@ -478,109 +561,199 @@ pub fn module_voice_event(p: Value) {
     let id = p.get("id").or(p.get("ID")).and_then(Value::as_str).unwrap_or("");
     let kind = p.get("kind").or(p.get("Kind")).and_then(Value::as_str).unwrap_or("");
     let value = p.get("value").or(p.get("Value")).cloned().unwrap_or(Value::Null);
+    let finished = p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true);
     let Some(s) = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade) else { return };
     if s.cancelled.load(Ordering::SeqCst) || s.provider.lock().unwrap().is_none() {
         return;
     }
-    let text = value.as_str().unwrap_or("");
-    match kind {
-        "speech_started" => {
-            // Some RTC sessions only send transcript deltas. A new VAD onset
-            // must also delimit replies when the previous final never arrived.
-            *s.turn.lock().unwrap() = TurnTiming::default();
-            s.dialog.confirmed_speech(Instant::now());
-            if s.first_audio.load(Ordering::Acquire) {
-                s.interrupted.store(true, Ordering::Release);
-            }
-        }
-        "user" => {
-            let finished = p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true);
-            {
-                let mut turn = s.turn.lock().unwrap();
-                if !turn.receiving_user { *turn = TurnTiming::default(); }
-                turn.receiving_user = !finished;
-                if turn.bot_at.is_none() && !turn.voice_logged { turn.user_at = Some(Instant::now()); }
-            }
-            if finished { s.dialog.on_streamed_user_final(text); } else { s.dialog.on_user(text); }
-        }
-        "bot" => {
-            {
-                let mut turn = s.turn.lock().unwrap();
-                if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
-                    turn.bot_at = Some(Instant::now());
+    s.handle_voice_event(kind, value, finished);
+}
+
+impl ChatGptSession {
+    fn handle_voice_event(&self, kind: &str, value: Value, finished: bool) {
+        let text = value.as_str().unwrap_or("");
+        match kind {
+            "speech_started" => {
+                // Some RTC sessions only send transcript deltas. A new VAD onset
+                // must also delimit replies when the previous final never arrived.
+                *self.turn.lock().unwrap() = TurnTiming::default();
+                let now = Instant::now();
+                self.dialog.confirmed_speech(now);
+                self.dialog.resume_muted_input(now);
+                let should_interrupt = {
+                    let mut state = self.reply_audio.lock().unwrap();
+                    match *state {
+                        ReplyAudio::Streaming { .. } => {
+                            *state = ReplyAudio::Discarding { server_ack: true, quiet_frames: 0 };
+                            true
+                        }
+                        ReplyAudio::Discarding { quiet_frames, .. } => {
+                            *state = if quiet_frames >= DISCARD_ACK_SILENCE_FRAMES {
+                                ReplyAudio::Idle
+                            } else {
+                                ReplyAudio::Discarding { server_ack: true, quiet_frames }
+                            };
+                            false
+                        }
+                        ReplyAudio::Idle => self.first_audio.load(Ordering::Acquire),
+                    }
+                };
+                if should_interrupt {
+                    self.interrupted.store(true, Ordering::SeqCst);
                 }
             }
-            s.dialog.on_bot(text)
-        }
-        "heard" => {
-            {
-                // Текст ответа и голос идут разными путями (канал событий и RTP): меряем, насколько
-                // голос отстаёт от текста, чтобы отличать медленный сервер от задержки на колонке.
-                let mut turn = s.turn.lock().unwrap();
-                if !turn.voice_logged && (turn.user_at.is_some() || turn.bot_at.is_some()) {
-                    turn.voice_logged = true;
-                    let now = Instant::now();
-                    let secs = |t: Option<Instant>| t.map_or("—".to_string(), |t| format!("{:.2} с", now.duration_since(t).as_secs_f64()));
-                    log::info!(
-                        "ChatGPT: реплика — голос через {} после расшифровки хозяина, через {} после первого текста ответа",
-                        secs(turn.user_at),
-                        secs(turn.bot_at)
-                    );
+            "user" => {
+                self.ack_reply_discard();
+                {
+                    let mut turn = self.turn.lock().unwrap();
+                    if !turn.receiving_user { *turn = TurnTiming::default(); }
+                    turn.receiving_user = !finished;
+                    if turn.bot_at.is_none() && !turn.voice_logged { turn.user_at = Some(Instant::now()); }
+                }
+                if finished { self.dialog.on_streamed_user_final(text); } else { self.dialog.on_user(text); }
+            }
+            "turn_done" => {
+                self.dialog.provider_turn_complete();
+                let mut state = self.reply_audio.lock().unwrap();
+                match *state {
+                    ReplyAudio::Streaming { .. } => *state = ReplyAudio::Idle,
+                    ReplyAudio::Discarding { quiet_frames, .. } => {
+                        *state = if quiet_frames >= DISCARD_ACK_SILENCE_FRAMES {
+                            ReplyAudio::Idle
+                        } else {
+                            ReplyAudio::Discarding { server_ack: true, quiet_frames }
+                        };
+                    }
+                    ReplyAudio::Idle => {}
                 }
             }
-            s.dialog.heard_voice();
-            if !s.first_audio.swap(true,Ordering::Relaxed) {
-                log::info!("ChatGPT: первый голос через {:.2} с от открытия сессии",s.created.elapsed().as_secs_f64());
-                if let Some(input) = *s.last_input.lock().unwrap() {
-                    log::info!("ChatGPT: от последнего речевого кадра до первого голоса {:.2} с",input.elapsed().as_secs_f64());
+            "bot" => {
+                if !text.trim().is_empty() {
+                    let mut state = self.reply_audio.lock().unwrap();
+                    if matches!(*state, ReplyAudio::Discarding { server_ack: true, .. }) {
+                        *state = ReplyAudio::Idle;
+                    }
+                }
+                {
+                    let mut turn = self.turn.lock().unwrap();
+                    if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
+                        turn.bot_at = Some(Instant::now());
+                    }
+                }
+                self.dialog.on_bot(text)
+            }
+            "heard" => {
+                if matches!(*self.reply_audio.lock().unwrap(), ReplyAudio::Discarding { .. }) {
+                    return;
+                }
+                {
+                    // Текст ответа и голос идут разными путями (канал событий и RTP): меряем, насколько
+                    // голос отстаёт от текста, чтобы отличать медленный сервер от задержки на колонке.
+                    let mut turn = self.turn.lock().unwrap();
+                    if !turn.voice_logged && (turn.user_at.is_some() || turn.bot_at.is_some()) {
+                        turn.voice_logged = true;
+                        let now = Instant::now();
+                        let secs = |t: Option<Instant>| t.map_or("—".to_string(), |t| format!("{:.2} с", now.duration_since(t).as_secs_f64()));
+                        log::info!(
+                            "ChatGPT: реплика — голос через {} после расшифровки хозяина, через {} после первого текста ответа",
+                            secs(turn.user_at),
+                            secs(turn.bot_at)
+                        );
+                    }
+                }
+                self.dialog.heard_voice();
+                if !self.first_audio.swap(true, Ordering::Relaxed) {
+                    log::info!("ChatGPT: первый голос через {:.2} с от открытия сессии", self.created.elapsed().as_secs_f64());
+                    if let Some(input) = *self.last_input.lock().unwrap() {
+                        log::info!("ChatGPT: от последнего речевого кадра до первого голоса {:.2} с", input.elapsed().as_secs_f64());
+                    }
                 }
             }
-        },
-        "model" => {
-            s.dialog.set_model(text);
-            if s.prompt_access.is_none() {
-                log::info!("ChatGPT: сервер сообщил модель {}", clip_error(text));
+            "model" => {
+                self.dialog.set_model(text);
+                if self.prompt_access.is_none() {
+                    log::info!("ChatGPT: сервер сообщил модель {}", clip_error(text));
+                }
             }
-        },
-        "working" => {
-            let delta = value.as_i64().unwrap_or(0) as i32;
-            if delta > 0 {
-                s.dialog.note_tool_call();
+            "working" => {
+                let delta = value.as_i64().unwrap_or(0) as i32;
+                if delta > 0 {
+                    *self.reply_audio.lock().unwrap() = ReplyAudio::Idle;
+                    self.dialog.note_tool_call();
+                }
+                self.dialog.working(delta);
             }
-            s.dialog.working(delta);
+            "limit" => {
+                let secs = value.as_i64().unwrap_or(60).clamp(1, 86400);
+                LIMITED_UNTIL.store(unix() + secs, Ordering::Relaxed);
+                let msg = format!("ChatGPT ограничил голосовые звонки аккаунта (429) [retry={secs}s]");
+                *self.last_failure.lock().unwrap() = Some(crate::voice_error::classify(
+                    "chatgpt",
+                    crate::voice_error::Stage::Stream,
+                    &msg,
+                    None,
+                    false,
+                ));
+            }
+            "error" => {
+                let message = self.fail(crate::voice_error::Stage::Stream, text);
+                log::info!("ChatGPT: ошибка сессии: {}", clip_error(&message));
+                self.dialog.finish_turn(&message);
+            }
+            "closed" => self.cancel(),
+            "audio" => {
+                let Ok(data) = B64.decode(text) else { return };
+                if data.len() % 2 != 0 {
+                    return;
+                }
+                let pcm: Vec<i16> = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                let silent = pcm.iter().all(|v| v.unsigned_abs() < RTC_SILENCE_PEAK);
+                {
+                    let mut state = self.reply_audio.lock().unwrap();
+                    match *state {
+                        ReplyAudio::Idle => {
+                            if !silent {
+                                *state = ReplyAudio::Streaming { quiet_frames: 0 };
+                            }
+                        }
+                        ReplyAudio::Streaming { mut quiet_frames } => {
+                            if silent {
+                                quiet_frames = quiet_frames.saturating_add(1);
+                                *state = if quiet_frames >= STREAMING_IDLE_SILENCE_FRAMES {
+                                    ReplyAudio::Idle
+                                } else {
+                                    ReplyAudio::Streaming { quiet_frames }
+                                };
+                            } else {
+                                *state = ReplyAudio::Streaming { quiet_frames: 0 };
+                            }
+                        }
+                        ReplyAudio::Discarding { server_ack, mut quiet_frames } => {
+                            if silent {
+                                quiet_frames = quiet_frames.saturating_add(1);
+                                *state = if (server_ack && quiet_frames >= DISCARD_ACK_SILENCE_FRAMES)
+                                    || quiet_frames >= DISCARD_MAX_SILENCE_FRAMES
+                                {
+                                    ReplyAudio::Idle
+                                } else {
+                                    ReplyAudio::Discarding { server_ack, quiet_frames }
+                                };
+                            } else {
+                                *state = ReplyAudio::Discarding { server_ack, quiet_frames: 0 };
+                            }
+                            return;
+                        }
+                    }
+                }
+                if let Some(tx) = self.out_tx.lock().unwrap().as_ref()
+                    && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
+                    && self.output_overflow.fetch_add(1, Ordering::Relaxed) == 0
+                {
+                    log::warn!("ChatGPT: переполнена очередь от голосового модуля к плееру");
+                }
+            }
+            _ => {}
         }
-        "limit" => {
-            let secs = value.as_i64().unwrap_or(60).clamp(1, 86400);
-            LIMITED_UNTIL.store(unix() + secs, Ordering::Relaxed);
-            let msg = format!("ChatGPT ограничил голосовые звонки аккаунта (429) [retry={secs}s]");
-            *s.last_failure.lock().unwrap() = Some(crate::voice_error::classify(
-                "chatgpt",
-                crate::voice_error::Stage::Stream,
-                &msg,
-                None,
-                false,
-            ));
-        }
-        "error" => {
-            let message = s.fail(crate::voice_error::Stage::Stream, text);
-            log::info!("ChatGPT: ошибка сессии: {}", clip_error(&message));
-            s.dialog.finish_turn(&message);
-        },
-        "closed" => s.cancel(),
-        "audio" => {
-            let Ok(data) = B64.decode(text) else { return };
-            if data.len() % 2 != 0 {
-                return;
-            }
-            let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-            if let Some(tx) = s.out_tx.lock().unwrap().as_ref()
-                && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
-                && s.output_overflow.fetch_add(1, Ordering::Relaxed) == 0
-            {
-                log::warn!("ChatGPT: переполнена очередь от голосового модуля к плееру");
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1144,6 +1317,13 @@ mod tests {
                     proxy: None,
                 },
             );
+            // Дождаться полного выхода фонового run() (включая finish()) и переоткрыть тестовый канал вывода.
+            let _ = super::Session::ready(&*s, std::time::Duration::from_secs(1));
+            let g = s.done.0.lock().unwrap();
+            let _ = s.done.1.wait_timeout_while(g, std::time::Duration::from_secs(1), |d| !*d);
+            let (tx, rx) = std::sync::mpsc::sync_channel(400);
+            *s.out_tx.lock().unwrap() = Some(tx);
+            *s.out_rx.lock().unwrap() = Some(rx);
             check(&s);
             super::Session::close(&*s);
             let _ = std::fs::remove_dir_all(dir);
@@ -1176,17 +1356,28 @@ mod tests {
     #[test]
     fn quiet_question_is_raised_by_the_wake_word_that_is_not_sent() {
         with_session("quiet", |s| {
+            // До калибровки звук поверх ответа не должен обучаться по остатку эха динамика.
+            super::Session::feed_over_reply(s, &wake(2.0, 250.0));
+            assert_eq!(super::Session::mic_gain(s), None, "по остатку ответа громкость не меряется");
+            s.pending.lock().unwrap().clear();
+
             super::Session::calibrate_mic(s, &wake(2.0, 250.0));
             assert!(s.pending.lock().unwrap().is_empty(), "мерка не уходит модели");
+            assert!(super::Session::mic_gain(s).is_some_and(|gain| (gain - super::MIC_GAIN_MAX).abs() < 0.2));
             // Вопрос тише слова активации и ниже порога, с которого мерка нашла бы голос сама.
             super::Session::feed(s, &tone(16_000, 35.0));
             let sent = std::mem::take(&mut *s.pending.lock().unwrap());
             assert_eq!(sent.len(), 16_000);
             assert!((rms(&sent) - 350.0).abs() < 15.0, "{}", rms(&sent));
             assert!(s.last_input.lock().unwrap().is_some());
-            // Во время ответа усиление меньше: в микрофоне остаток эха.
+            // Во время ответа при подтверждённой речи усиление выше старого 3x, но ниже потолка 10x.
             super::Session::feed_over_reply(s, &tone(16_000, 35.0));
-            assert!((rms(&s.pending.lock().unwrap()) - 105.0).abs() < 6.0);
+            let over_reply = std::mem::take(&mut *s.pending.lock().unwrap());
+            assert!((rms(&over_reply) - 210.0).abs() < 10.0, "{}", rms(&over_reply));
+            // Сомнительные обрывки ответа без детектора речи человека уходят без усиления (1x).
+            super::Session::feed_over_reply_unboosted(s, &tone(16_000, 35.0));
+            let unboosted = std::mem::take(&mut *s.pending.lock().unwrap());
+            assert!((rms(&unboosted) - 35.0).abs() < 2.0, "{}", rms(&unboosted));
         });
     }
 
@@ -1262,5 +1453,110 @@ mod tests {
         let music_reply = super::recover_after_tools(&["Включил с YouTube: Track.".into()], &tracker).unwrap();
         assert_eq!(music_reply.text, "Включил с YouTube: Track.");
         assert!(music_reply.close_dialog);
+    }
+
+    fn encode_pcm(samples: &[i16]) -> serde_json::Value {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        serde_json::Value::String(B64.encode(bytes))
+    }
+
+    #[test]
+    fn local_speech_onset_stops_streaming_discards_inflight_old_reply_and_plays_new_reply() {
+        with_session("barge-in", |s| {
+            use super::Session;
+            assert!(s.needs_settled_playback());
+            let out = s.take_audio().unwrap();
+
+            // До начала первого ответа локальный всплеск не должен переводить сессию в сброс.
+            s.speech_onset();
+            assert!(!s.interrupted());
+
+            // Начался голосовой ответ ChatGPT.
+            s.handle_voice_event("bot", "Старый длинный ответ".into(), false);
+            s.handle_voice_event("heard", serde_json::Value::Null, false);
+            s.handle_voice_event("audio", encode_pcm(&[1_200; 960]), false);
+            assert_eq!(out.try_recv().unwrap()[0], 1_200);
+
+            // Человек заговорил поверх ответа: плеер останавливается мгновенно, хвост старого RTP отбрасывается.
+            s.speech_onset();
+            assert!(s.interrupted(), "локальное перебивание должно сразу остановить вывод");
+            assert!(!s.interrupted());
+
+            // Летящие по сети пакеты старого ответа и короткая пауза между предложениями не перезапускают плеер.
+            s.handle_voice_event("heard", serde_json::Value::Null, false);
+            s.handle_voice_event("audio", encode_pcm(&[1_500; 960]), false);
+            for _ in 0..60 {
+                s.handle_voice_event("audio", encode_pcm(&[0; 960]), false);
+            }
+            s.handle_voice_event("audio", encode_pcm(&[1_600; 960]), false);
+            assert!(out.try_recv().is_err(), "хвост старой реплики до подтверждения сервера должен гаситься");
+
+            // Сервер увидел речь пользователя, старый TTS стих на RTP-треке -> новый ответ проходит с первого кадра.
+            s.handle_voice_event("speech_started", serde_json::Value::Null, false);
+            s.handle_voice_event("audio", encode_pcm(&[1_700; 960]), false);
+            assert!(out.try_recv().is_err(), "последний пакет в полёте сразу после speech_started тоже гасится");
+            for _ in 0..super::DISCARD_ACK_SILENCE_FRAMES {
+                s.handle_voice_event("audio", encode_pcm(&[0; 960]), false);
+            }
+            s.handle_voice_event("audio", encode_pcm(&[2_400; 960]), false);
+            assert_eq!(out.try_recv().unwrap()[0], 2_400, "новая реплика после перебивания должна звучать сразу");
+
+            // Повторное перебивание, где сервер прислал turn_done и сразу текст новой реплики.
+            s.speech_onset();
+            assert!(s.interrupted());
+            s.handle_voice_event("audio", encode_pcm(&[1_900; 960]), false);
+            assert!(out.try_recv().is_err());
+            s.handle_voice_event("user", "Новый вопрос".into(), true);
+            s.handle_voice_event("bot", "Новый ответ".into(), false);
+            s.handle_voice_event("audio", encode_pcm(&[3_100; 960]), false);
+            assert_eq!(out.try_recv().unwrap()[0], 3_100);
+        });
+    }
+
+    #[test]
+    fn false_local_onset_recovers_after_continuous_rtp_silence_and_music_only_cuts_tail() {
+        with_session("barge-music", |s| {
+            use super::Session;
+            let out = s.take_audio().unwrap();
+
+            // Во время генерации музыка не обрывает ответ локально.
+            s.handle_voice_event("heard", serde_json::Value::Null, false);
+            s.handle_voice_event("audio", encode_pcm(&[1_000; 960]), false);
+            assert_eq!(out.try_recv().unwrap()[0], 1_000);
+            s.speech_onset_over_music();
+            assert!(!s.interrupted());
+
+            // После завершения реплики сервером хвост в плеере можно сбросить и под музыку.
+            s.handle_voice_event("turn_done", serde_json::Value::Null, false);
+            assert!(s.dialog.is_turn_complete());
+            s.speech_onset_over_music();
+            assert!(s.interrupted());
+
+            // Перебивание словом «Джарвис» одновременно глушит диалог и сбрасывает текущий RTP-поток.
+            s.handle_voice_event("audio", encode_pcm(&[1_050; 960]), false);
+            let _ = out.try_recv().unwrap();
+            s.wake_interrupt();
+            assert!(s.interrupted());
+            assert!(s.dialog.muted());
+            s.handle_voice_event("audio", encode_pcm(&[1_080; 960]), false);
+            assert!(out.try_recv().is_err());
+            s.dialog.unmute();
+            for _ in 0..super::DISCARD_MAX_SILENCE_FRAMES {
+                s.handle_voice_event("audio", encode_pcm(&[0; 960]), false);
+            }
+
+            // Если локальный детектор сработал на кашель без speech_started от сервера,
+            // после окончания старого ответа (800 мс цифровой тишины RTP) вывод снова открыт.
+            s.handle_voice_event("audio", encode_pcm(&[1_100; 960]), false);
+            let _ = out.try_recv().unwrap();
+            s.speech_onset();
+            assert!(s.interrupted());
+            for _ in 0..super::DISCARD_MAX_SILENCE_FRAMES {
+                s.handle_voice_event("audio", encode_pcm(&[0; 960]), false);
+            }
+            s.handle_voice_event("audio", encode_pcm(&[2_200; 960]), false);
+            assert_eq!(out.try_recv().unwrap()[0], 2_200);
+        });
     }
 }
