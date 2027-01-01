@@ -41,6 +41,7 @@ END_MARKERS = (
     "разговор: тишина",
     "разговор прерван",
     "разговор: нет ответа",
+    "без ответа модели",
     "разговор: остановлен",
     "разговор: команда выполнена",
     "разговор: один ответ",
@@ -206,7 +207,7 @@ def main():
     ap.add_argument("--spool", default=f"{DATA}/wav-inject")
     ap.add_argument("--wake", default=str(HERE / "voice-set/kws/hit/hit-01.wav"))
     ap.add_argument("--background", default=str(HERE / "voice-set/background/sherlock-60s.wav"))
-    ap.add_argument("--mixed", default=str(HERE / "voice-set/background/sherlock-wake-mixed.wav"),
+    ap.add_argument("--mixed", default=str(HERE / "voice-set/background/wake-then-sherlock.wav"),
                     help="variant b: background with the wake word mixed in")
     ap.add_argument("--background-s", type=float, default=60.0)
     ap.add_argument("--tail-s", type=float, default=10.0)
