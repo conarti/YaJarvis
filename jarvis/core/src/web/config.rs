@@ -488,6 +488,9 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     if v.get("local_domain").is_some() {
         app.mdns.notify_config_change();
     }
+    if v.get("chatgpt_voice_transport").is_some() || v.get("vpn").is_some() {
+        app.plugins.vpn_changed.notify_waiters();
+    }
     ok()
 }
 fn save_profile_in_store(

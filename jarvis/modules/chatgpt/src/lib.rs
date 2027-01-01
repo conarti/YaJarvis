@@ -21,16 +21,28 @@ pub struct ChatGpt {
     generation:Arc<std::sync::atomic::AtomicU64>,poller:Mutex<Option<tokio::task::JoinHandle<()>>>,
     issuer:String,codex:String,call_url:String,usage_url:String,usage_cache:usage::Cache,
     client_cache:Mutex<Option<(Value,reqwest::Client)>>,
+    udp_warm:Mutex<Option<(SocketAddr,Vec<u8>,std::time::Instant)>>,
     standby:Mutex<Option<rtc_voice::StandbyPeer>>,standby_lock:tokio::sync::Mutex<()>,
     voices:Mutex<std::collections::BTreeMap<String,Arc<rtc_voice::RtcVoice>>>,voice_lock:tokio::sync::Mutex<()>,
 }
 impl ChatGpt {
-    pub fn new(services:Callback)->Self{Self{services,account_admin:Arc::new(tokio::sync::Mutex::new(())),refresh:tokio::sync::Mutex::new(()),login:Arc::new(Mutex::new(Value::Null)),generation:Arc::new(std::sync::atomic::AtomicU64::new(0)),poller:Mutex::new(None),usage_url:"https://chatgpt.com/backend-api/wham/usage".into(),usage_cache:usage::Cache::default(),issuer:ISSUER.into(),codex:"https://chatgpt.com/backend-api/codex/responses".into(),call_url:"https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas".into(),client_cache:Mutex::default(),standby:Mutex::default(),standby_lock:tokio::sync::Mutex::new(()),voices:Mutex::default(),voice_lock:tokio::sync::Mutex::new(())}}
+    pub fn new(services:Callback)->Self{Self{services,account_admin:Arc::new(tokio::sync::Mutex::new(())),refresh:tokio::sync::Mutex::new(()),login:Arc::new(Mutex::new(Value::Null)),generation:Arc::new(std::sync::atomic::AtomicU64::new(0)),poller:Mutex::new(None),usage_url:"https://chatgpt.com/backend-api/wham/usage".into(),usage_cache:usage::Cache::default(),issuer:ISSUER.into(),codex:"https://chatgpt.com/backend-api/codex/responses".into(),call_url:"https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas".into(),client_cache:Mutex::default(),udp_warm:Mutex::default(),standby:Mutex::default(),standby_lock:tokio::sync::Mutex::new(()),voices:Mutex::default(),voice_lock:tokio::sync::Mutex::new(())}}
     async fn client(&self)->Result<reqwest::Client,String>{self.client_for(&(self.services)("network".into(),json!({})).await?)}
     fn client_for(&self,network:&Value)->Result<reqwest::Client,String>{
         if let Some(error)=network["error"].as_str(){return Err(error.into());}
-        let mut cached=self.client_cache.lock().unwrap();if let Some((route,client))=cached.as_ref(){if route==network{return Ok(client.clone());}}
-        let client=client(network)?;*cached=Some((network.clone(),client.clone()));Ok(client)
+        let key=json!([network["socks"],network["user"],network["pass"],network["generation"]]);
+        let mut cached=self.client_cache.lock().unwrap();if let Some((route,client))=cached.as_ref(){if *route==key{return Ok(client.clone());}}
+        let client=client(network)?;*cached=Some((key,client.clone()));Ok(client)
+    }
+    async fn warm_udp(&self,network:&Value,enabled:bool){
+        if !enabled || network["voice_transport"]=="tcp"{return;}
+        let Some(route)=rtc_runtime::RoutedRuntime::udp_route(network) else{return;};
+        let due={
+            let mut slot=self.udp_warm.lock().unwrap();
+            let fresh=slot.as_ref().is_some_and(|(addr,user,at)|*addr==route.address && *user==route.user && at.elapsed()<Duration::from_secs(45));
+            if fresh{false}else{*slot=Some((route.address,route.user.clone(),std::time::Instant::now()));true}
+        };
+        if due{rtc_udp::warm(route).await;}
     }
     fn take_standby(&self,network:&Value)->Option<rtc_voice::StandbyPeer>{
         let peer=self.standby.lock().unwrap().take()?;
@@ -67,7 +79,7 @@ impl ChatGpt {
         }
     }
     pub fn login_state(&self)->Value{self.login.lock().unwrap().clone()}
-    pub fn stop(&self){self.generation.fetch_add(1,std::sync::atomic::Ordering::SeqCst);if let Some(task)=self.poller.lock().unwrap().take(){task.abort();}*self.login.lock().unwrap()=Value::Null;self.standby.lock().unwrap().take();self.voices.lock().unwrap().clear();self.client_cache.lock().unwrap().take();}
+    pub fn stop(&self){self.generation.fetch_add(1,std::sync::atomic::Ordering::SeqCst);if let Some(task)=self.poller.lock().unwrap().take(){task.abort();}*self.login.lock().unwrap()=Value::Null;self.standby.lock().unwrap().take();self.voices.lock().unwrap().clear();self.client_cache.lock().unwrap().take();self.udp_warm.lock().unwrap().take();}
     pub async fn shutdown(&self){let voices=std::mem::take(&mut*self.voices.lock().unwrap());let standby=self.standby.lock().unwrap().take();self.stop();for (_,voice) in voices{voice.close().await;}if let Some(peer)=standby{peer.close().await;}}
     pub async fn request(&self,method:&str,params:Value)->Result<Value,String>{
         match method{
@@ -86,17 +98,19 @@ impl ChatGpt {
                     if network["error"].as_str().is_none() {
                         let client=self.client_for(&network)?;
                         let mut url=reqwest::Url::parse(&self.call_url).map_err(|_|"Неверный адрес звонка ChatGPT")?;
-                        let warm=if url.host_str()==Some("chatgpt.com"){
+                        let live_host=url.host_str()==Some("chatgpt.com");
+                        let warm=if live_host{
                             url.set_path("/cdn-cgi/trace");
                             url.set_query(None);
                             client.get(url)
                         }else{
                             client.head(url)
                         };
-                        // Reuse DNS, SOCKS, H2 TLS, access token and a local WebRTC PeerConnection without opening an OpenAI call.
+                        // Reuse DNS, SOCKS, H2 TLS, UDP relay, access token and a local WebRTC PeerConnection without opening an OpenAI call.
                         let _=tokio::join!(
                             self.token_with_margin(900),
                             async{if let Ok(response)=warm.timeout(Duration::from_secs(4)).send().await{let _=response.bytes().await;}},
+                            self.warm_udp(&network,live_host),
                             self.ensure_standby(&network),
                         );
                     }

@@ -2,103 +2,196 @@
 //! The socket supplied by ICE is retained for its candidate address but never sends media.
 use super::rtc_runtime::Route;
 use std::{
-    future::Future,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
+    io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket as AsyncSocket},
 };
 use webrtc::runtime::{AsyncUdpSocket, RecvMeta, Transmit};
 
-type Opening = Pin<Box<dyn Future<Output = io::Result<Association>> + Send>>;
-enum State {
-    Opening(Opening),
-    Ready(Association),
-    Failed(io::ErrorKind),
-}
 struct Association {
     control: TcpStream,
     relay: AsyncSocket,
 }
+
+#[derive(Default)]
+struct Inner {
+    ready: OnceLock<Result<AsyncSocket, io::ErrorKind>>,
+    closed: AtomicBool,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl Inner {
+    fn register_waker(&self, waker: &Waker) {
+        if waker.will_wake(Waker::noop()) {
+            return;
+        }
+        let mut wakers = self.wakers.lock().unwrap();
+        if wakers.len() >= 8 {
+            wakers.clear();
+        }
+        if !wakers.iter().any(|w| w.will_wake(waker)) {
+            wakers.push(waker.clone());
+        }
+    }
+
+    fn wake_all(&self) {
+        let wakers: Vec<Waker> = self.wakers.lock().unwrap().drain(..).collect();
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
 pub(super) struct Socket {
     candidate: UdpSocket,
+    route: Route,
     armed: Arc<AtomicBool>,
-    arm_wakers: Arc<Mutex<Vec<Waker>>>,
-    state: Mutex<State>,
+    started: AtomicBool,
+    inner: Arc<Inner>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
+
 impl std::fmt::Debug for Socket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SocksUdpSocket")
     }
 }
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.get_mut().unwrap().take() {
+            task.abort();
+        }
+    }
+}
+
 impl Socket {
-    pub fn new(
-        candidate: UdpSocket,
-        route: Route,
-        armed: Arc<AtomicBool>,
-        arm_wakers: Arc<Mutex<Vec<Waker>>>,
-    ) -> io::Result<Self> {
+    pub fn new(candidate: UdpSocket, route: Route, armed: Arc<AtomicBool>) -> io::Result<Self> {
         candidate.local_addr()?;
-        Ok(Self {
+        let socket = Self {
             candidate,
+            route,
             armed,
-            arm_wakers,
-            state: Mutex::new(State::Opening(Box::pin(async move {
-                tokio::time::timeout(Duration::from_secs(10), open(route))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "SOCKS UDP association timeout")
-                    })?
-            }))),
-        })
+            started: AtomicBool::new(false),
+            inner: Arc::default(),
+            task: Mutex::new(None),
+        };
+        if socket.armed.load(Ordering::Acquire) {
+            socket.ensure_started();
+        }
+        Ok(socket)
     }
 
-    fn arm_now(&self) {
-        let mut wakers = self.arm_wakers.lock().unwrap();
+    pub fn arm(&self) {
         self.armed.store(true, Ordering::Release);
-        for waker in wakers.drain(..) {
-            waker.wake();
-        }
+        self.ensure_started();
     }
-}
-fn ready<'a>(state: &'a mut State, cx: &mut Context<'_>) -> Poll<io::Result<&'a mut Association>> {
-    if let State::Opening(future) = state {
-        *state = match std::task::ready!(future.as_mut().poll(cx)) {
-            Ok(association) => State::Ready(association),
-            Err(e) => State::Failed(e.kind()),
+
+    fn ensure_started(&self) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.started.store(false, Ordering::Release);
+            return;
         };
+        let route = self.route.clone();
+        let inner = self.inner.clone();
+        let join = handle.spawn(async move {
+            let opened = tokio::time::timeout(Duration::from_secs(10), open(route))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "SOCKS UDP association timeout")
+                })
+                .and_then(|res| res);
+            match opened {
+                Ok(Association { mut control, relay }) => {
+                    let _ = inner.ready.set(Ok(relay));
+                    inner.wake_all();
+                    let mut byte = [0u8; 1];
+                    let _ = control.read(&mut byte).await;
+                    inner.closed.store(true, Ordering::Release);
+                    inner.wake_all();
+                }
+                Err(err) => {
+                    let _ = inner.ready.set(Err(err.kind()));
+                    inner.closed.store(true, Ordering::Release);
+                    inner.wake_all();
+                }
+            }
+        });
+        *self.task.lock().unwrap() = Some(join);
+        self.inner.wake_all();
     }
-    if let State::Ready(association) = state {
-        // Register the receiver's waker on the control connection too. Losing the VPN
-        // terminates ICE immediately instead of leaving media waiting on a dead UDP port.
-        let mut byte = [0];
-        if let Poll::Ready(result) =
-            Pin::new(&mut association.control).poll_read(cx, &mut ReadBuf::new(&mut byte))
-        {
-            let kind = result
-                .err()
-                .map(|e| e.kind())
-                .unwrap_or(io::ErrorKind::ConnectionAborted);
-            *state = State::Failed(kind);
+
+    fn poll_ready(&self, cx: &mut Context<'_>, force_arm: bool) -> Poll<io::Result<&AsyncSocket>> {
+        if force_arm {
+            self.arm();
+        } else if !self.armed.load(Ordering::Acquire) {
+            self.inner.register_waker(cx.waker());
+            if !self.armed.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
         }
-    }
-    match state {
-        State::Ready(a) => Poll::Ready(Ok(a)),
-        State::Failed(kind) => {
-            Poll::Ready(Err(io::Error::new(*kind, "SOCKS UDP association closed")))
+        self.ensure_started();
+        loop {
+            if let Some(result) = self.inner.ready.get() {
+                return match result {
+                    Ok(_) if self.inner.closed.load(Ordering::Acquire) => Poll::Ready(Err(
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "SOCKS UDP association closed",
+                        ),
+                    )),
+                    Ok(relay) => Poll::Ready(Ok(relay)),
+                    Err(kind) => Poll::Ready(Err(io::Error::new(
+                        *kind,
+                        "SOCKS UDP association closed",
+                    ))),
+                };
+            }
+            self.inner.register_waker(cx.waker());
+            if self.inner.ready.get().is_none() {
+                return Poll::Pending;
+            }
         }
-        State::Opening(_) => unreachable!(),
     }
 }
+
+pub(super) async fn warm(route: Route) {
+    let Ok(Ok(Association { control: _control, relay })) =
+        tokio::time::timeout(Duration::from_secs(2), open(route)).await
+    else {
+        return;
+    };
+    let port = relay.local_addr().map(|a| a.port()).unwrap_or(0).to_be_bytes();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_le_bytes();
+    let mut stun = [0u8; 20];
+    stun[..8].copy_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42]);
+    stun[8..10].copy_from_slice(&port);
+    stun[10..20].copy_from_slice(&nanos[..10]);
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 207, 0)), 3478);
+    if let Ok(packet) = encode(target, &stun)
+        && relay.send(&packet).await.is_ok()
+    {
+        let mut buf = [0u8; 256];
+        let _ = tokio::time::timeout(Duration::from_millis(800), relay.recv(&mut buf)).await;
+    }
+}
+
 async fn open(route: Route) -> io::Result<Association> {
     let local: SocketAddr = if route.address.is_ipv4() {
         (Ipv4Addr::LOCALHOST, 0).into()
@@ -145,12 +238,18 @@ async fn open(route: Route) -> io::Result<Association> {
         _ => return Err(io::Error::other("VPN UDP relay must have a loopback IP")),
     };
     let port = control.read_u16().await?;
+    let address = if address.is_unspecified() {
+        route.address.ip()
+    } else {
+        address
+    };
     if !address.is_loopback() || port == 0 {
         return Err(io::Error::other("VPN UDP relay must be local"));
     }
     relay.connect((address, port)).await?;
     Ok(Association { control, relay })
 }
+
 fn encode(target: SocketAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.len() > 8_190 || target.port() == 0 {
         return Err(io::Error::new(
@@ -173,6 +272,7 @@ fn encode(target: SocketAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
     bytes.extend(payload);
     Ok(bytes)
 }
+
 fn decode(bytes: &[u8]) -> Option<(SocketAddr, &[u8])> {
     if bytes.get(..3)? != [0, 0, 0] {
         return None;
@@ -194,20 +294,19 @@ fn decode(bytes: &[u8]) -> Option<(SocketAddr, &[u8])> {
     }
     Some((SocketAddr::new(ip, port), bytes.get(end + 2..)?))
 }
+
 impl AsyncUdpSocket for Socket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.candidate.local_addr()
     }
+
     fn poll_send(&self, cx: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>> {
-        if !self.armed.load(Ordering::Acquire) {
-            self.arm_now();
-        }
         let packet = encode(transmit.destination, transmit.contents)?;
-        let mut state = self.state.lock().unwrap();
-        let association = std::task::ready!(ready(&mut state, cx))?;
-        std::task::ready!(association.relay.poll_send(cx, &packet))?;
+        let relay = std::task::ready!(self.poll_ready(cx, true))?;
+        std::task::ready!(relay.poll_send(cx, &packet))?;
         Poll::Ready(Ok(transmit.contents.len()))
     }
+
     fn poll_recv(
         &self,
         cx: &mut Context<'_>,
@@ -217,22 +316,25 @@ impl AsyncUdpSocket for Socket {
         if bufs.is_empty() || meta.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if !self.armed.load(Ordering::Acquire) {
-            let mut wakers = self.arm_wakers.lock().unwrap();
-            if !self.armed.load(Ordering::Acquire) {
-                if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                    wakers.push(cx.waker().clone());
-                }
-                return Poll::Pending;
-            }
-        }
-        let mut state = self.state.lock().unwrap();
-        let association = std::task::ready!(ready(&mut state, cx))?;
+        let relay = std::task::ready!(self.poll_ready(cx, false))?;
         let mut packet = [0; 65_535];
         // Limit malformed relay packets per poll, so a noisy relay cannot starve the reactor.
         for _ in 0..8 {
             let mut buffer = ReadBuf::new(&mut packet);
-            std::task::ready!(association.relay.poll_recv(cx, &mut buffer))?;
+            match relay.poll_recv(cx, &mut buffer) {
+                Poll::Pending => {
+                    self.inner.register_waker(cx.waker());
+                    if self.inner.closed.load(Ordering::Acquire) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "SOCKS UDP association closed",
+                        )));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(())) => {}
+            }
             let Some((addr, payload)) = decode(buffer.filled()) else {
                 continue;
             };
@@ -248,5 +350,60 @@ impl AsyncUdpSocket for Socket {
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_associate_accepts_unspecified_bind_addr_and_rejects_external() {
+        for (bind_ip, ok) in [([0, 0, 0, 0], true), ([192, 0, 2, 1], false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let udp_relay = AsyncSocket::bind("127.0.0.1:0").await.unwrap();
+            let relay_port = udp_relay.local_addr().unwrap().port();
+            let route = Route {
+                address: listener.local_addr().unwrap(),
+                user: b"u".to_vec(),
+                pass: b"p".to_vec(),
+                udp: true,
+            };
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut g = [0; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[5, 2]).await.unwrap();
+                let mut a = [0; 5];
+                s.read_exact(&mut a).await.unwrap();
+                s.write_all(&[1, 0]).await.unwrap();
+                let mut req = [0; 10];
+                s.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req[..3], &[5, 3, 0]);
+                let mut resp = vec![5, 0, 0, 1];
+                resp.extend(bind_ip);
+                resp.extend(relay_port.to_be_bytes());
+                s.write_all(&resp).await.unwrap();
+                if ok {
+                    let mut pkt = [0; 64];
+                    let (n, from) = udp_relay.recv_from(&mut pkt).await.unwrap();
+                    let (dst, data) = decode(&pkt[..n]).unwrap();
+                    assert_eq!(data, b"ping");
+                    let reply = encode(dst, b"pong").unwrap();
+                    udp_relay.send_to(&reply, from).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            let res = open(route).await;
+            assert_eq!(res.is_ok(), ok);
+            if let Ok(assoc) = res {
+                let target: SocketAddr = "198.51.100.7:3478".parse().unwrap();
+                assoc.relay.send(&encode(target, b"ping").unwrap()).await.unwrap();
+                let mut buf = [0; 64];
+                let n = assoc.relay.recv(&mut buf).await.unwrap();
+                assert_eq!(decode(&buf[..n]).unwrap().1, b"pong");
+            }
+            server.await.unwrap();
+        }
     }
 }

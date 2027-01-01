@@ -506,13 +506,78 @@ async fn forced_udp_uses_udp_with_a_peer_that_also_offers_tcp() {
     call_mode(json!({"voice_transport": "udp"}), false, false, false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_vpn_prefers_udp_without_tcp_ice_and_falls_back_when_udp_drops() {
+    for (drop_udp, expected_transport) in [(false, "udp"), (true, "tcp")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vpn = jarvis_vpn::Vpn::new();
+        let network = vpn.request(json!({"link": format!("vless://00112233-4455-6677-8899-aabbccddeeff@{}", listener.local_addr().unwrap())})).await.unwrap();
+        let tcp_streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tcp_count = tcp_streams.clone();
+        let proxy = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (mut io, _) = accepted.unwrap();
+                        let tcp_count = tcp_count.clone();
+                        tasks.spawn(async move {
+                            let mut prefix = [0; 22];
+                            if io.read_exact(&mut prefix).await.is_err() { return; }
+                            let port = u16::from_be_bytes([prefix[19], prefix[20]]);
+                            let ip: std::net::IpAddr = match prefix[21] {
+                                1 => { let mut ip = [0; 4]; io.read_exact(&mut ip).await.unwrap(); std::net::Ipv4Addr::from(ip).into() }
+                                3 => { let mut ip = [0; 16]; io.read_exact(&mut ip).await.unwrap(); std::net::Ipv6Addr::from(ip).into() }
+                                2 => { let len = io.read_u8().await.unwrap() as usize; let mut host = vec![0; len]; io.read_exact(&mut host).await.unwrap(); String::from_utf8(host).unwrap().parse().unwrap() }
+                                _ => panic!("address type"),
+                            };
+                            io.write_all(&[0, 0]).await.unwrap();
+                            if prefix[18] == 1 {
+                                tcp_count.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(mut target) = tokio::net::TcpStream::connect((ip, port)).await {
+                                    let _ = tokio::io::copy_bidirectional(&mut io, &mut target).await;
+                                }
+                            } else if drop_udp {
+                                let mut sink = [0; 2048];
+                                while io.read(&mut sink).await.unwrap_or(0) > 0 {}
+                            } else {
+                                let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+                                socket.connect((ip, port)).await.unwrap();
+                                let (mut read, mut write) = tokio::io::split(io);
+                                let send = async { loop { let size = read.read_u16().await? as usize; let mut payload = vec![0; size]; read.read_exact(&mut payload).await?; socket.send(&payload).await?; } };
+                                let receive = async { let mut payload = [0; 65535]; loop { let size = socket.recv(&mut payload).await?; write.write_u16(size as u16).await?; write.write_all(&payload[..size]).await?; } };
+                                let _: std::io::Result<()> = tokio::select! { r = send => r, r = receive => r };
+                            }
+                        });
+                    }
+                    _ = tasks.join_next(), if !tasks.is_empty() => {}
+                }
+            }
+        });
+        call_mode_expect(network, false, false, false, Some(expected_transport), true).await;
+        if !drop_udp {
+            assert_eq!(tcp_streams.load(Ordering::SeqCst), 1, "live UDP auto mode must not open TCP ICE streams");
+        } else {
+            assert!(tcp_streams.load(Ordering::SeqCst) >= 2, "dropped UDP auto mode must fall back to TCP ICE");
+        }
+        vpn.stop().await;
+        proxy.abort();
+        let _ = proxy.await;
+    }
+}
+
 async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
+    call_mode_expect(network, fallback, dot, remote_tcp, None, false).await;
+}
+
+async fn call_mode_expect(network:Value, fallback: bool, dot: bool, remote_tcp: bool, expected: Option<&'static str>, offer_both: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
-        let transport = match network["voice_transport"].as_str() {
+        let forced = match network["voice_transport"].as_str() {
             Some("tcp") => Some("tcp"),
             Some("udp") => Some("udp"),
             _ => None,
         };
+        let selected = expected.or(forced);
         let tcp_only = remote_tcp || (network["socks"].is_string() && network["udp"] == false);
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
         let reports=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let stats=reports.clone();
@@ -526,7 +591,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let (channels,mut channel_rx)=tokio::sync::mpsc::channel(1);let (audio,mut audio_rx)=tokio::sync::mpsc::channel(32);
         let gathered=Arc::new(tokio::sync::Notify::new());let handler=Arc::new(PeerHandler{gathered:gathered.clone(),channel:channels,audio});
         let mut media=MediaEngine::default();media.register_codec(RTCRtpCodecParameters{rtp_codec:RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]},payload_type:111,..Default::default()},RtpCodecKind::Audio).unwrap();
-        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp || transport.is_some() { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
+        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp || offer_both || forced.is_some() { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
         let remote_ssrc=0x54455354;
         let remote_codec=RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]};
         let remote_track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("peer".into(),"audio".into(),"peer".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(remote_ssrc),..Default::default()},codec:remote_codec,..Default::default()}])).unwrap());
@@ -566,13 +631,14 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             }
             let offer = body["sdp"].as_str().unwrap();
             let (tcp, udp) = candidate_counts(offer);
-            match transport {
+            match forced {
                 Some("tcp") => assert!(tcp > 0 && udp == 0),
                 Some("udp") => assert!(udp > 0 && tcp == 0),
+                _ if offer_both => assert!(tcp > 0 && udp > 0),
                 _ => {}
             }
             pc.set_remote_description(RTCSessionDescription::offer(offer.to_string()).unwrap()).await.unwrap();let answer=pc.create_answer(None).await.unwrap();pc.set_local_description(answer).await.unwrap();let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;let answer=pc.local_description().await.unwrap().sdp;
-            if transport.is_some() {
+            if forced.is_some() || offer_both {
                 let (tcp, udp) = candidate_counts(&answer);
                 assert!(tcp > 0 && udp > 0);
             }
@@ -609,7 +675,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let opened = provider.request("voice.open",json!({"id":"local-call","profile":{"voice":"aube","thread":"thread-stable"},"instructions":"You are Jarvis"})).await.unwrap();
         assert_eq!(opened["requested_model"], if fallback { LIVE_1 } else { LIVE_11 });
         server.await.unwrap();
-        if let Some(transport) = transport {
+        if let Some(transport) = selected {
             let pair = remote.sctp().await.unwrap().transport().ice_transport()
                 .get_selected_candidate_pair().await.unwrap().unwrap();
             assert_eq!(pair.remote().protocol.to_string(), transport);

@@ -13,6 +13,7 @@ const LATE_PACKET_GRACE: Duration = Duration::from_millis(40);
 const REBUFFER_STEP: Duration = Duration::from_millis(30);
 const STREAM_RESET_GAP: Duration = Duration::from_millis(500);
 const MAX_SEQ_JUMP: u16 = 8;
+const UDP_ICE_HEADSTART: Duration = Duration::from_millis(750);
 const AUDIO_PAYLOAD: u8 = 111;
 const AUDIO_SSRC: u32 = 0x4a415256;
 // Общие для каталога аккаунта ChatGPT и звонков Codex V3. Голоса
@@ -34,6 +35,7 @@ struct StandbyInner{
     dc:Arc<dyn DataChannel>,
     offer:String,
     handler:Arc<Handler>,
+    ice_rx:tokio::sync::watch::Receiver<bool>,
     conn_rx:tokio::sync::watch::Receiver<u8>,
     stop:tokio::sync::watch::Sender<bool>,
     stop_rx:tokio::sync::watch::Receiver<bool>,
@@ -86,9 +88,10 @@ impl StandbyPeer{
         }
         let setting = setting.build();
         let (stop,stop_rx)=tokio::sync::watch::channel(false);
+        let (ice_tx,ice_rx)=tokio::sync::watch::channel(false);
         let (conn_tx,conn_rx)=tokio::sync::watch::channel(0u8);
         let gathered=Arc::new(tokio::sync::Notify::new());
-        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
+        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),ice_tx,conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
         // The proxied TCP stream's local endpoint is loopback. Advertise the same
         // IP for ICE active candidates; NoAccept still prevents incoming direct traffic.
         let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(if udp_only { vec![] } else { vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }] }).build().await.map_err(|e|e.to_string())?);
@@ -102,7 +105,7 @@ impl StandbyPeer{
         let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;
         let offer=pc.local_description().await.ok_or("Нет предложения SDP")?.sdp;
         guard.0.take();
-        Ok(Self(Some(StandbyInner{network,runtime,tcp_only,pc,track,dc,offer,handler,conn_rx,stop,stop_rx,created:Instant::now()})))
+        Ok(Self(Some(StandbyInner{network,runtime,tcp_only,pc,track,dc,offer,handler,ice_rx,conn_rx,stop,stop_rx,created:Instant::now()})))
     }
     pub async fn close(mut self){
         if let Some(inner)=self.0.take(){
@@ -354,7 +357,7 @@ async fn forward_audio(
         }
     }
 }
-struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
+struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,ice_tx:tokio::sync::watch::Sender<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
 impl Handler {
     fn claim(&self, id: String) { *self.id.lock().unwrap() = Some(id); }
     fn current_id(&self) -> Option<String> { self.id.lock().unwrap().clone() }
@@ -364,6 +367,9 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_ice_gathering_state_change(&self,state:RTCIceGatheringState){if state==RTCIceGatheringState::Complete{self.gathered.notify_one();}}
     async fn on_ice_connection_state_change(&self,state:RTCIceConnectionState){
         if self.current_id().is_some() { eprintln!("chatgpt_voice_connect stage=ice state={state:?}"); }
+        if matches!(state, RTCIceConnectionState::Connected | RTCIceConnectionState::Completed) {
+            let _ = self.ice_tx.send_if_modified(|ok| if !*ok { *ok = true; true } else { false });
+        }
     }
     async fn on_connection_state_change(&self,state:RTCPeerConnectionState){
         if self.current_id().is_some() { eprintln!("chatgpt_voice_connect stage=peer state={state:?}"); }
@@ -652,6 +658,7 @@ async fn connect_rtc_call(
         dc,
         offer,
         handler,
+        mut ice_rx,
         mut conn_rx,
         stop,
         stop_rx: receiver,
@@ -785,18 +792,40 @@ async fn connect_rtc_call(
     pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(|e| e.to_string())?)
         .await
         .map_err(|e| e.to_string())?;
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let offered = passive_candidates.len();
     let mut queued = 0;
-    for candidate in passive_candidates {
-        if pc.add_ice_candidate(candidate).await.is_ok() {
-            queued += 1;
+    if !tcp_only && udp_candidates > 0 && !passive_candidates.is_empty() {
+        let udp_ice_ok = tokio::time::timeout(UDP_ICE_HEADSTART, async {
+            tokio::select! {
+                _ = conn_rx.wait_for(|&s| s != 0) => true,
+                res = ice_rx.wait_for(|&ok| ok) => res.is_ok(),
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !udp_ice_ok && *conn_rx.borrow() == 0 {
+            for candidate in passive_candidates {
+                if pc.add_ice_candidate(candidate).await.is_ok() {
+                    queued += 1;
+                }
+            }
+            eprintln!("chatgpt_voice_connect stage=tcp_ice offered={offered} queued={queued} fallback=true");
+        } else {
+            eprintln!("chatgpt_voice_connect stage=tcp_ice offered={offered} queued=0 fallback=false");
         }
+    } else {
+        for candidate in passive_candidates {
+            if pc.add_ice_candidate(candidate).await.is_ok() {
+                queued += 1;
+            }
+        }
+        eprintln!("chatgpt_voice_connect stage=tcp_ice offered={offered} queued={queued}");
     }
-    eprintln!("chatgpt_voice_connect stage=tcp_ice offered={offered} queued={queued}");
     if tcp_only && queued == 0 {
         return Err("[rtc_ice_dtls] Не удалось активировать TCP ICE".into());
     }
-    let connected = tokio::time::timeout(Duration::from_secs(12), async {
+    let connected = tokio::time::timeout_at(connect_deadline, async {
         let state = *conn_rx
             .wait_for(|&s| s != 0)
             .await
