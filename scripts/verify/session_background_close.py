@@ -210,7 +210,7 @@ def main():
                     help="variant b: background with the wake word mixed in")
     ap.add_argument("--background-s", type=float, default=60.0)
     ap.add_argument("--tail-s", type=float, default=10.0)
-    ap.add_argument("--limit", type=float, default=30.0,
+    ap.add_argument("--limit", type=float, default=35.0,
                     help="seconds after the reference point within which the conversation must close")
     ap.add_argument("--volume", type=int, default=15)
     ap.add_argument("--out", default=None, help="directory for the log slice and result json")

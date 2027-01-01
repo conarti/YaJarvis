@@ -93,7 +93,8 @@ def main():
     ap.add_argument("--wake", default=str(HERE / "voice-set/kws/hit/hit-01.wav"))
     ap.add_argument("--cmd1", default=str(HERE / "voice-set/commands/cmd-2plus2.wav"))
     ap.add_argument("--cmd2", default=str(HERE / "voice-set/commands/cmd-3plus3.wav"))
-    ap.add_argument("--gap-s", type=float, default=10.0, help="pause after the first reply before the second request")
+    ap.add_argument("--gap-s", type=float, default=None,
+                    help="pause after the first reply before the second request; default follow_up_s - 2 read from /api/state (CEO criterion)")
     ap.add_argument("--volume", type=int, default=15)
     ap.add_argument("--out", default=None)
     ap.add_argument("--keychain-service", default="YaJarvis-Midi")
@@ -133,6 +134,14 @@ def main():
     def state():
         st, _, b = panel._open("/api/state", method="GET")
         return json.loads(b)
+
+    if args.gap_s is None:
+        fu = float(state().get("settings", {}).get("follow_up_s", 0) or 0)
+        if fu <= 2:
+            print(f"follow_up_s={fu} too small for the follow_up_s-2 criterion", file=sys.stderr)
+            return 2
+        args.gap_s = fu - 2
+        print(f"gap_s = follow_up_s({fu}) - 2 = {args.gap_s}")
 
     def lines():
         st, _, b = panel._open("/api/logs?src=jarvis&n=2000", method="GET")
