@@ -687,12 +687,15 @@ async fn connect_rtc_call(
             .header("OAI-Language", "ru-RU")
     };
     let send = |model| {
-        let session = json!({
+        let mut session = json!({
             "model": model,
-            "instructions": instructions,
             "audio": {"output": {"voice": voice}},
             "delegation": {"type": "client"},
+            "initial_items": [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}]
         });
+        if model != LIVE_11 {
+            session["instructions"] = instructions.into();
+        }
         post(&provider.call_url)
             .header("OpenAI-Alpha", "quicksilver=v2")
             .header("session-id", thread)
