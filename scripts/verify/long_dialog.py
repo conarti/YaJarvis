@@ -180,22 +180,27 @@ def main():
             print("wake", dt.datetime.now().strftime("%H:%M:%S"))
             # Wait until the greeting reply has finished, or until ready if there is no greeting.
             greeting_done = False
+            wake_reply_on = bool(state().get("settings", {}).get("wake_reply_enabled"))
+            ready_seen_wall = None
             t1 = time.time()
             while time.time() < t1 + 25:
                 ann = annotated(lines(), mark)
                 starts = [t for t, l in ann if any(k in l for k in REPLY_MARKERS)]
                 if starts:
                     end = reply_audio_end(ann, starts[0])
-                    # audio end is known once a later AEC line is zero, or 3 s after start
                     later_zero = any(REF_RMS.search(l) and int(REF_RMS.search(l).group(1)) == 0 and t > end for t, l in ann)
                     if later_zero or (dt.datetime.now() - starts[0]).total_seconds() >= 4:
                         greeting_done = True
                         notes.append(f"greeting reply start {fmt(starts[0])} audio end {fmt(end)}")
                         break
-                if any("разговор готов" in l for _, l in ann) and (time.time() - t1) > 12 and not starts:
-                    notes.append("no greeting reply within 12 s after ready; sending first request")
-                    break
-                time.sleep(0.4)
+                if any("разговор готов" in l for _, l in ann):
+                    if ready_seen_wall is None:
+                        ready_seen_wall = time.time()
+                    wait_greet_s = 2.5 if wake_reply_on else 0.5
+                    if (time.time() - ready_seen_wall) >= wait_greet_s and not starts:
+                        notes.append(f"ready without model greeting ({wait_greet_s}s, wake_reply={wake_reply_on}); sending first request")
+                        break
+                time.sleep(0.3)
             time.sleep(0.6)
             put(args.cmd1, "02-cmd1")
             cmd1_at = dt.datetime.now()
