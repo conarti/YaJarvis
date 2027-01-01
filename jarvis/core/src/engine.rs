@@ -386,6 +386,17 @@ fn session_stuck_silent_with(
     last_idle >= max_silent
 }
 
+/// Сессия по слову без нового ответа модели: закрыть через `limit` после max(готовность разговора,
+/// конец последнего ответа модели). Сдвигают отсчёт только ответы модели, не вход.
+fn no_model_reply_expired(
+    by_word: bool,
+    model_busy: bool,
+    since_model_reply: Duration,
+    limit: Option<Duration>,
+) -> bool {
+    by_word && !model_busy && limit.is_some_and(|limit| since_model_reply >= limit)
+}
+
 /// Перебивать ответ словом активации только когда колонка реально говорит, после окна сходимости VQE AEC
 /// на начале фразы и с повышенным порогом уверенности (чтобы остаточное эхо первого слова не обрывало ответ).
 fn should_wake_interrupt(
@@ -5839,6 +5850,11 @@ impl Engine {
         let play_buffer = lim_snapshot.effective_play_buffer();
         let max_unanswered_wake = lim_snapshot.effective_unanswered_wake();
         let max_silent_session = lim_snapshot.effective_silent_session();
+        let max_no_model_reply = lim_snapshot.effective_no_model_reply();
+        // Отсчёт «без ответа модели»: готовность разговора, дальше только конец ответа модели.
+        let mut model_reply_end = ready_at;
+        let mut model_was_busy = false;
+        let mut model_reply_text = String::new();
         loop {
             if name.waiting() {
                 let heard = x.dialog().utterance().1;
@@ -6253,6 +6269,39 @@ impl Engine {
                 .filter(|&t| t >= opening_at)
                 .map(|t| t.elapsed());
             let deferred = &x.dialog().deferred;
+            // Ответ модели идёт: звучит, синтезируется, ждёт звука после текста или работает инструмент.
+            let (_, model_text) = x.dialog().spoken();
+            let model_busy = speaking
+                || whispering
+                || delegations > 0
+                || x.dialog().awaiting_tool_reply()
+                || deferred.rendering()
+                || deferred.delivery_grace();
+            let now = Instant::now();
+            if model_busy {
+                model_reply_end = now;
+            } else if model_was_busy {
+                model_reply_end = last_voice.filter(|&t| t > model_reply_end).unwrap_or(now);
+            } else if model_text != model_reply_text && !model_text.trim().is_empty() {
+                // Текстовый ответ без звука.
+                model_reply_end = now;
+            }
+            model_was_busy = model_busy;
+            model_reply_text = model_text;
+            if !waiting_for_reply
+                && no_model_reply_expired(by_word, model_busy, model_reply_end.elapsed(), max_no_model_reply)
+            {
+                log::info!(
+                    "разговор: {:.0} с без ответа модели — окончен",
+                    max_no_model_reply.unwrap_or_default().as_secs_f64()
+                );
+                self.player.stop(true);
+                self.player.wait_released(Duration::from_millis(1500));
+                events.ended("error");
+                x.dialog().finish_turn("");
+                close(&sess);
+                return None;
+            }
             if !waiting_for_reply && !deferred.rendering() && !deferred.delivery_grace() && session_stuck_silent_with(
                 by_word,
                 answered,
@@ -9628,6 +9677,20 @@ mod tests {
         assert!(super::session_stuck_silent_with(
             true, false, false, 0, 0, s(38), Some(s(16)), None, Some(s(15)), s(45),
         ));
+    }
+
+    #[test]
+    fn no_model_reply_closes_after_limit_unless_model_is_busy() {
+        let s = std::time::Duration::from_secs;
+        let f = super::no_model_reply_expired;
+        // 30 с от готовности или от конца последнего ответа модели — закрываем, вход на это не влияет.
+        assert!(!f(true, false, s(29), Some(s(30))));
+        assert!(f(true, false, s(30), Some(s(30))));
+        // Модель отвечает, звук ещё играет или работает инструмент — не закрываем.
+        assert!(!f(true, true, s(60), Some(s(30))));
+        // Не по слову или лимит выключен — не закрываем.
+        assert!(!f(false, false, s(60), Some(s(30))));
+        assert!(!f(true, false, s(600), None));
     }
 
     #[test]

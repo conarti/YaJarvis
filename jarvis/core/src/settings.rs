@@ -387,6 +387,9 @@ pub struct LimitsSettings {
     pub limit_unanswered_wake: bool,
     pub unanswered_wake_s: i64,
     #[serde(default = "default_true")]
+    pub limit_no_model_reply: bool,
+    pub no_model_reply_s: i64,
+    #[serde(default = "default_true")]
     pub limit_utterance: bool,
     pub max_utterance_s: i64,
     #[serde(default = "default_true")]
@@ -422,6 +425,8 @@ impl Default for LimitsSettings {
             silent_session_s: 45,
             limit_unanswered_wake: true,
             unanswered_wake_s: 25,
+            limit_no_model_reply: true,
+            no_model_reply_s: 30,
             limit_utterance: true,
             max_utterance_s: 45,
             limit_stop_verify: true,
@@ -444,6 +449,7 @@ impl LimitsSettings {
         self.play_buffer_ms = self.play_buffer_ms.clamp(500, 15_000);
         self.silent_session_s = self.silent_session_s.clamp(10, 300);
         self.unanswered_wake_s = self.unanswered_wake_s.clamp(5, 180);
+        self.no_model_reply_s = self.no_model_reply_s.clamp(10, 300);
         self.max_utterance_s = self.max_utterance_s.clamp(10, 180);
         self
     }
@@ -528,6 +534,13 @@ impl LimitsSettings {
     pub fn effective_unanswered_wake(self) -> Option<std::time::Duration> {
         self.limit_unanswered_wake
             .then(|| std::time::Duration::from_secs(self.unanswered_wake_s.clamp(5, 180) as u64))
+    }
+
+    /// Сессия по слову закрывается, если модель столько секунд не давала нового ответа: отсчёт от готовности
+    /// разговора или от конца последнего ответа модели. Речь, расшифровки и перебивания на входе его не продлевают.
+    pub fn effective_no_model_reply(self) -> Option<std::time::Duration> {
+        self.limit_no_model_reply
+            .then(|| std::time::Duration::from_secs(self.no_model_reply_s.clamp(10, 300) as u64))
     }
 
     pub fn effective_max_utterance_samples(self) -> usize {

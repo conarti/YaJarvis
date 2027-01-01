@@ -308,7 +308,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                     | "limit_tool_images" | "limit_screencast" | "limit_min_speech"
                     | "limit_click_filter" | "limit_barge_rms" | "limit_barge_hold"
                     | "limit_play_buffer" | "limit_silent_session"
-                    | "limit_unanswered_wake" | "limit_utterance" | "limit_stop_verify" => {
+                    | "limit_unanswered_wake" | "limit_no_model_reply" | "limit_utterance" | "limit_stop_verify" => {
                         let b = lv.as_bool().ok_or_else(|| invalid(format!("limits.{lk} должен быть true/false")))?;
                         out[k][lk] = b.into();
                     }
@@ -316,7 +316,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                     | "keep_tool_images" | "screencast_max_s" | "min_speech_ms"
                     | "click_rms_min" | "barge_in_rms" | "barge_hold_ms"
                     | "play_buffer_ms" | "silent_session_s"
-                    | "unanswered_wake_s" | "max_utterance_s" => {
+                    | "unanswered_wake_s" | "no_model_reply_s" | "max_utterance_s" => {
                         let n = lv.as_i64().ok_or_else(|| invalid(format!("limits.{lk} должен быть целым числом")))?;
                         out[k][lk] = n.into();
                     }
