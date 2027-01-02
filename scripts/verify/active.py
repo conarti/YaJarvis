@@ -111,6 +111,24 @@ def main():
         if got is None or got > VOLUME_CAP:
             raise RuntimeError(f"volume {got} above cap {VOLUME_CAP}, aborting audible checks")
 
+        ps, plugins = req_json("/api/plugins")
+        cs, catalog = req_json("/api/plugins/catalog?scope=official")
+        us, update = req_json("/api/update")
+        stable = (update.get("stable") or {}).get("enabled", False)
+        items = catalog.get("items") or []
+        good = (ps == cs == us == 200 and isinstance(plugins.get("installed"), list)
+                and isinstance(items, list) and bool(items) and isinstance(stable, bool))
+        detail = f"plugins={ps} catalog={cs} items={len(items)} stable={stable}"
+        if stable is True:
+            upload = panel._open("/api/plugins/upload", data=b"", method="POST")[0]
+            pc, _ = post("/api/plugins/install", {"id": "pc-control", "ask": True})
+            after, current = req_json("/api/plugins")
+            def inventory(data):
+                return {p["id"]: p.get("version") for p in data["installed"]}
+            good = good and upload == pc == 400 and after == 200 and inventory(plugins) == inventory(current)
+            detail += f" upload={upload} pc-control={pc}"
+        check("plugins_catalog_policy", good, detail, "I.plugins")
+
         if "session" not in skip:
             cur_settings = state().get("settings") or {}
             follow_up_s = float(cur_settings.get("follow_up_s") or 0)
