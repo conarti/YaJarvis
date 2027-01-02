@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 
 REPO = "conarti/YaJarvis"
 GH_REPO = "github.com/" + REPO
@@ -304,8 +305,13 @@ def upload(root, key, approve, commit):
            "--notes", f"Signed Midi Stable {approve}. Verified release assets.", binary=True)
         # Never resume/modify a pre-existing draft. An interrupted attempt remains
         # a draft for explicit owner review, and a duplicate attempt fails closed.
-        releases = api("releases?per_page=100", pages=True)
-        matches = [r for r in releases if r.get("tag_name") == tag]
+        matches = []
+        for attempt in range(5):
+            releases = api("releases?per_page=100", pages=True)
+            matches = [r for r in releases if r.get("tag_name") == tag]
+            if matches or attempt == 4:
+                break
+            time.sleep(1.5)
         require(len(matches) == 1, "Cannot identify the newly created draft")
         release = matches[0]
         check_release(release, approve, commit, draft=True)
