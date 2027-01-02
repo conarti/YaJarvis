@@ -2,7 +2,7 @@
 """Active checks on the TEST speaker (Mini only): change state through the panel API,
 check the answer, restore the original state. Volume never goes above VOLUME_CAP.
 
-Usage: scripts/verify/active.sh <host> [--out DIR] [--label NAME] [--skip vpn,ai,music,timer,volume,session]
+Usage: scripts/verify/active.sh <host> [--out DIR] [--label NAME] [--skip vpn,ai,music,timer,volume,session,barge]
 Refuses any host other than the Mini."""
 import argparse, json, os, sys, time, datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,15 +41,26 @@ def main():
                        "at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")})
         print(f"  [{'PASS' if good else 'FAIL'}] {cid}: {detail}")
 
-    def post(path, body, method="POST", timeout=15):
-        status, _, raw = panel._open(path, data=json.dumps(body).encode(), method=method, timeout=timeout)
+    def req_json(path, body=None, method="GET", timeout=15):
+        data = json.dumps(body).encode() if body is not None else None
+        status, _, raw = panel._open(path, data=data, method=method, timeout=timeout)
         try:
             return status, json.loads(raw)
         except ValueError:
             return status, {"raw": raw.decode("utf-8", "replace")[:300]}
 
+    def post(path, body, method="POST", timeout=15):
+        return req_json(path, body=body, method=method, timeout=timeout)
+
     def put_settings(patch, timeout=15):
         return post("/api/settings", patch, method="PUT", timeout=timeout)
+
+    def wake_diag():
+        s, j = req_json("/api/train/wake/diagnostics", method="GET")
+        return s, (j if isinstance(j, dict) else {})
+
+    def put_wake_diag(music_val, reply_val):
+        return post("/api/train/wake/diagnostics", {"music": int(music_val), "reply": int(reply_val)}, method="PUT")
 
     def delete(path):
         status, _, _ = panel._open(path, method="DELETE")
@@ -72,13 +83,20 @@ def main():
         return panel.get("music")["json"] or {}
 
     st0 = state()
+    s0 = st0.get("settings") or {}
     orig_volume = (st0.get("speaker") or {}).get("volume_pct")
     orig_node = active_node()
     orig_playing = music().get("playing")
     orig_transport = st0.get("chatgpt_voice_transport")
-    orig_limits = ((st0.get("settings") or {}).get("limits") or {})
+    orig_limits = s0.get("limits") or {}
     orig_noreply_on = orig_limits.get("limit_no_model_reply")
     orig_noreply_s = orig_limits.get("no_model_reply_s")
+    orig_voice_barge = s0.get("voice_barge_in")
+    orig_wake_int = s0.get("wake_interrupt")
+    orig_wake_sens = s0.get("wake_sensitivity")
+    _, wd0 = wake_diag()
+    orig_wake_music = wd0.get("music", 0)
+    orig_wake_reply = wd0.get("reply", 0)
     instance_before = health.get("instance_id")
     created_timer = None
     print(f"original: volume={orig_volume}% vpn={orig_node and orig_node[2]} transport={orig_transport} playing={orig_playing}")
@@ -110,6 +128,24 @@ def main():
                   cap_valid and s_put == 200 and got_probe == probe_s and s_rest == 200 and got_rest == orig_noreply_s,
                   f"on={orig_noreply_on} cap={orig_noreply_s}s probe={got_probe}->{got_rest} follow_up={follow_up_s}s",
                   "B.session")
+
+        if "barge" not in skip:
+            barge_flags_ok = (orig_voice_barge is True and orig_wake_int is True
+                              and isinstance(orig_wake_sens, (int, float)) and 1 <= int(orig_wake_sens) <= 10)
+            probe_ws = 8 if int(orig_wake_sens or 7) != 8 else 7
+            probe_wr = 9 if int(orig_wake_reply or 0) != 9 else 6
+            s_ws1, _ = put_settings({"wake_sensitivity": probe_ws})
+            s_wr1, wd1 = put_wake_diag(orig_wake_music, probe_wr)
+            s_ws2, _ = put_settings({"wake_sensitivity": int(orig_wake_sens or 7)})
+            s_wr2, wd2 = put_wake_diag(orig_wake_music, orig_wake_reply)
+            ok_barge = (barge_flags_ok
+                        and s_ws1 == 200 and wd1.get("base") == probe_ws
+                        and s_wr1 == 200 and wd1.get("reply") == probe_wr
+                        and s_ws2 == 200 and wd2.get("base") == orig_wake_sens
+                        and s_wr2 == 200 and wd2.get("reply") == orig_wake_reply)
+            check("barge_in_settings", ok_barge,
+                  f"voice_barge={orig_voice_barge} wake_int={orig_wake_int} sens={orig_wake_sens}->{wd1.get('base')}->{wd2.get('base')} reply_sens={orig_wake_reply}->{wd1.get('reply')}->{wd2.get('reply')}",
+                  "B.barge_in")
 
         if "vpn" not in skip and orig_transport in ("auto", "tcp", "udp"):
             alt_t = "auto" if orig_transport != "auto" else "tcp"
@@ -166,13 +202,15 @@ def main():
             sub_id, node_id, node_name = orig_node
             nodes = next(s["nodes"] for s in state()["vpn_subscriptions"] if s["id"] == sub_id)
             orig_net = next(x for x in nodes if x["id"] == node_id).get("network")
-            alts = [n for n in nodes if n["id"] != node_id and n.get("supported") and n.get("network") == orig_net]
+            same_net = [n for n in nodes if n["id"] != node_id and n.get("supported") and n.get("network") == orig_net]
+            other_net = [n for n in nodes if n["id"] != node_id and n.get("supported") and n.get("network") != orig_net]
+            alts = same_net + other_net
             if not alts:
-                check("vpn_switch", False, "no alternative node with the same transport", "F.vpn")
+                check("vpn_switch", False, "no alternative supported node in subscription", "F.vpn")
             else:
                 picked = None
                 last_s = None
-                for alt in alts[:3]:
+                for alt in alts[:4]:
                     last_s, _ = post(f"/api/vpn/subscriptions/{sub_id}/select", {"node_id": alt["id"]}, timeout=30)
                     time.sleep(3)
                     now = active_node()
@@ -181,7 +219,7 @@ def main():
                         break
                 if picked:
                     alt, now = picked
-                    check("vpn_switch", True, f"select {alt['name']}: HTTP {last_s}, active={now[2]}", "F.vpn")
+                    check("vpn_switch", True, f"select {alt['name']} ({alt.get('network')}): HTTP {last_s}, active={now[2]}", "F.vpn")
                 else:
                     now = active_node()
                     check("vpn_switch", False, f"select {alts[0]['name']}: HTTP {last_s}, active={now and now[2]}", "F.vpn")
@@ -199,8 +237,14 @@ def main():
             post("/api/music", {"action": "stop"})
         if orig_transport in ("auto", "tcp", "udp") and state().get("chatgpt_voice_transport") != orig_transport:
             put_settings({"chatgpt_voice_transport": orig_transport})
+        cur_s = state().get("settings") or {}
+        if orig_wake_sens is not None and cur_s.get("wake_sensitivity") != orig_wake_sens:
+            put_settings({"wake_sensitivity": int(orig_wake_sens)})
+        _, wd_cur = wake_diag()
+        if wd_cur.get("music") != orig_wake_music or wd_cur.get("reply") != orig_wake_reply:
+            put_wake_diag(orig_wake_music, orig_wake_reply)
         if orig_noreply_s is not None:
-            cur_lim = ((state().get("settings") or {}).get("limits") or {})
+            cur_lim = (cur_s.get("limits") or {})
             if cur_lim.get("no_model_reply_s") != orig_noreply_s or cur_lim.get("limit_no_model_reply") != orig_noreply_on:
                 put_settings({"limits": {"no_model_reply_s": int(orig_noreply_s),
                                          "limit_no_model_reply": bool(orig_noreply_on)}})
@@ -215,19 +259,25 @@ def main():
             post("/api/speaker/volume", {"percent": orig_volume})
             time.sleep(1)
         st_end = state()
+        s_end = st_end.get("settings") or {}
+        _, wd_end = wake_diag()
         rv = (st_end.get("speaker") or {}).get("volume_pct")
         rn = active_node()
         rp = music().get("playing")
         rt = st_end.get("chatgpt_voice_transport")
-        r_cap = (((st_end.get("settings") or {}).get("limits") or {}).get("no_model_reply_s"))
+        r_cap = ((s_end.get("limits") or {}).get("no_model_reply_s"))
+        r_ws = s_end.get("wake_sensitivity")
+        r_wr = wd_end.get("reply")
         h2 = smoke.find_panel(a.host)[1] or {}
         restored = (rv == orig_volume
                     and (rn and rn[1]) == (orig_node and orig_node[1])
                     and rp == orig_playing
                     and rt == orig_transport
-                    and r_cap == orig_noreply_s)
+                    and r_cap == orig_noreply_s
+                    and r_ws == orig_wake_sens
+                    and r_wr == orig_wake_reply)
         check("state_restored", restored,
-              f"volume {rv}/{orig_volume}, vpn {rn and rn[2]}, transport {rt}/{orig_transport}, cap {r_cap}/{orig_noreply_s}, playing {rp}/{orig_playing}",
+              f"volume {rv}/{orig_volume}, vpn {rn and rn[2]}, transport {rt}/{orig_transport}, cap {r_cap}/{orig_noreply_s}, sens {r_ws}/{orig_wake_sens} reply_sens {r_wr}/{orig_wake_reply}, playing {rp}/{orig_playing}",
               "-")
         check("no_restart_during_active", h2.get("instance_id") == instance_before,
               f"instance_id before={instance_before} after={h2.get('instance_id')}", "-")
