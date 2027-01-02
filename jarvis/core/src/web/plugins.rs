@@ -11,9 +11,9 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::MutexGuard;
 
-static PACKAGE_CHANGE: Mutex<()> = Mutex::const_new(());
+use crate::plugins::PACKAGE_CHANGE;
 
 fn package_busy() -> Response {
     bad("Подождите завершения изменений плагинов на колонке")
@@ -52,12 +52,14 @@ fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
 }
 
 pub async fn install(State(app): State<App>, body: Bytes) -> Response {
-    if app.updater.family_enabled() {return bad("Версии плагинов закреплены выпуском Stable");}
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let Ok(mut req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
+    if app.updater.family_enabled() {
+        if let Err(e) = app.plugins.family_package(&req.id, &req.repo, req.automatic, req.update) { return bad(e); }
+    }
     req.automatic = false;
     let repo = if req.repo.is_empty() { crate::PLUGINS_REPO } else { &req.repo };
-    if repo.eq_ignore_ascii_case(crate::PLUGINS_REPO) {
+    if !app.updater.family_enabled() && repo.eq_ignore_ascii_case(crate::PLUGINS_REPO) {
         if crate::plugins::compiled_modules().iter().any(|module| module == &req.id) && !req.update {
             return match app.plugins.install_module(&req.id).await {Ok(m)=>reply(StatusCode::OK,json!({"ok":true,"plugin":m})),Err(e)=>bad(e)};
         }
@@ -92,10 +94,12 @@ fn installed(app: App, result: Installation, operation: MutexGuard<'static, ()>)
 }
 
 pub async fn update_all(State(app): State<App>, Json(mut requests): Json<Vec<InstallRequest>>) -> Response {
-    if app.updater.family_enabled() {return bad("Версии плагинов закреплены выпуском Stable");}
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     if requests.len() > 64 {
         return bad("Слишком много плагинов в одном обновлении");
+    }
+    if app.updater.family_enabled() {
+        requests.retain(|r| app.plugins.family_package(&r.id, &r.repo, r.automatic, true).is_ok());
     }
     for req in &mut requests {
         req.automatic = false;
@@ -374,8 +378,10 @@ pub async fn icon(State(app): State<App>, Path(id): Path<String>) -> Response {
 }
 
 pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if app.updater.family_enabled() {return bad("Состав плагинов закреплён выпуском Stable");}
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    if app.updater.family_enabled() {
+        if let Err(e) = app.plugins.family_package(&id, "", false, true) { return bad(e); }
+    }
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
             app.engine.cancel_plugin_dialog(&id);
@@ -401,6 +407,38 @@ pub async fn onboarded(State(app): State<App>, Query(q): Query<HashMap<String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn family_manual_catalog_only() {
+        let (app, dir) = crate::web::ha_bridge::tests::test_app();
+        std::fs::write(dir.join(jarvis_station::family::CONFIG), b"{}").unwrap();
+        assert!(app.updater.family_enabled());
+        assert!(app.plugins.family_package("training", "", false, false).is_ok());
+        assert!(app.plugins.family_package("training", &crate::PLUGINS_REPO.to_uppercase(), false, false).is_ok());
+        assert!(!automatic(&app).await);
+        assert_eq!(upload(State(app.clone()), Query(HashMap::new()), Bytes::new()).await.status(), StatusCode::BAD_REQUEST);
+        let mut batch = Vec::new();
+        for id in ["telegram", "vpn"] {
+            std::fs::create_dir_all(dir.join("plugins").join(id)).unwrap();
+            app.plugins.inner.lock().unwrap().state.insert(id.into(), crate::plugins::PluginState {
+                source: if id == "vpn" { "conarti/yajarvis-plugin-vpn" } else { "file" }.into(),
+                family_signed: id == "vpn", official: false, ..Default::default()
+            });
+        }
+        for body in [json!({"id":"telegram"}), json!({"id":"vpn"}), json!({"id":"training","repo":"community/plugin"}),
+            json!({"id":"training","automatic":true}), json!({"id":"pc-control"}), json!({"id":"wake-pc"}),
+            json!({"id":"pc-screen"}), json!({"id":"web-browser"})] {
+            assert_eq!(install(State(app.clone()), Bytes::from(body.to_string())).await.status(), StatusCode::BAD_REQUEST);
+            batch.push(serde_json::from_value(body).unwrap());
+        }
+        let res = update_all(State(app.clone()), Json(batch)).await;
+        let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["errors"], json!([]));
+        assert_eq!(reply["updated"], json!([]));
+        assert_eq!(remove(State(app), Path("telegram".into())).await.status(), StatusCode::BAD_REQUEST);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn nightly_updates_select_only_installed_plugins_with_tracked_packages() {

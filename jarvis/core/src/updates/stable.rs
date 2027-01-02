@@ -264,12 +264,44 @@ fn verify_for_release(
     }
     Ok(result)
 }
-fn verify_retained(data: &Path, retained: &[Retained]) -> Result<(), String> {
+fn regular_tree(dir: &Path) -> Result<(), String> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) { return Err(err()); }
+    for entry in std::fs::read_dir(dir).map_err(|_| err())? {
+        let entry = entry.map_err(|_| err())?;
+        let kind = entry.file_type().map_err(|_| err())?;
+        if kind.is_dir() { regular_tree(&entry.path())?; }
+        else if !kind.is_file() { return Err(err()); }
+    }
+    Ok(())
+}
+
+// Startup runs before Host::load. Read provenance from the persisted state, not the UI list.
+fn catalog_states(data: &Path) -> BTreeMap<String, crate::plugins::PluginState> {
+    let path = data.join("plugins.json");
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { return BTreeMap::new(); }
+    crate::secrets::read_decrypted(data, &path)
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, Option<crate::plugins::PluginState>>>(v).ok())
+        .unwrap_or_default().into_iter().filter_map(|(id, state)| {
+            state.filter(|s| s.catalog_official() && allowed_id(&id)).map(|s| (id, s))
+        }).collect()
+}
+
+fn catalog_version(dir: &Path, id: &str) -> Result<String, String> {
+    let path = dir.join("plugin.json");
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024) { return Err(err()); }
+    let m: Value = serde_json::from_slice(&std::fs::read(path).map_err(|_| err())?).map_err(|_| err())?;
+    let main = m["main"].as_str().ok_or_else(err)?;
+    if m["id"] != id || !matches!(main, "plugin" | "main.lua") || !dir.join(main).is_file() { return Err(err()); }
+    m["version"].as_str().filter(|v| !v.is_empty()).map(str::to_owned).ok_or_else(err)
+}
+
+// Effective retained versions exclude explicit official uninstall tombstones.
+fn verify_retained(data: &Path, retained: &[Retained]) -> Result<BTreeMap<String, String>, String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    if retained.is_empty() {
-        return Ok(());
-    }
+    let mut versions = BTreeMap::new();
+    if retained.is_empty() { return Ok(versions); }
+    let states = catalog_states(data);
     let plugins = data.join("plugins");
     if !std::fs::symlink_metadata(&plugins).is_ok_and(|m| m.is_dir()) {
         return Err("Каталог сохранённых плагинов недоступен".into());
@@ -279,9 +311,18 @@ fn verify_retained(data: &Path, retained: &[Retained]) -> Result<(), String> {
             return Err(err());
         }
         let dir = plugins.join(&pin.id);
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return Err("Каталог сохранённого плагина недоступен".into());
+        let official = states.get(&pin.id);
+        if official.is_some_and(|s| s.removed) && std::fs::symlink_metadata(&dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) { continue; }
+        regular_tree(&dir)?;
+        if official.is_some_and(|s| !s.removed) {
+            let version = catalog_version(&dir, &pin.id)?;
+            if crate::plugins::newer(&version, &pin.version) {
+                versions.insert(pin.id.clone(), version);
+                continue;
+            }
         }
+        versions.insert(pin.id.clone(), pin.version.clone());
         let mut bytes = Vec::new();
         for (name, expected) in &pin.files {
             let path = dir.join(name);
@@ -330,6 +371,19 @@ fn verify_retained(data: &Path, retained: &[Retained]) -> Result<(), String> {
             return Err("Версия сохранённого плагина не совпала".into());
         }
     }
+    Ok(versions)
+}
+
+fn verify_extra(data: &Path, p: &Value) -> Result<(), String> {
+    let id = p["id"].as_str().ok_or_else(err)?;
+    let root = data.join("plugins");
+    if !catalog_states(data).get(id).is_some_and(|s| !s.removed)
+        || !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+        return Err("Выпуск Stable не содержит установленный плагин".into());
+    }
+    let dir = root.join(id);
+    regular_tree(&dir)?;
+    if p["version"] != catalog_version(&dir, id)? { return Err(err()); }
     Ok(())
 }
 fn compatible(m: &Manifest, c: &Config) -> Result<(), String> {
@@ -490,6 +544,8 @@ impl Updater {
         selected: Option<u64>,
         can_apply: impl Fn() -> bool + Send + Sync,
     ) -> Result<(), String> {
+        let _packages = crate::plugins::PACKAGE_CHANGE.try_lock()
+            .map_err(|_| "Идёт изменение плагинов")?;
         let _operation = self
             .operation
             .try_lock()
@@ -536,7 +592,7 @@ impl Updater {
                 .chain(m.retained.iter().map(|pin| pin.id.as_str()))
                 .any(|id| Some(id) == p["id"].as_str())
             {
-                return Err("Выпуск Stable не содержит установленный плагин".into());
+                verify_extra(&self.data, p)?;
             }
         }
         // The snapshot operation additionally checks each copy and never replaces
@@ -754,13 +810,13 @@ impl Updater {
         if m.release_id != release_id || m.version != crate::version() {
             return Err("Версия запуска Stable не совпала".into());
         }
-        verify_retained(&self.data, &m.retained)?;
+        let retained = verify_retained(&self.data, &m.retained)?;
         let installed = self.host.list();
         for (id, version) in m
             .plugins
             .iter()
             .map(|p| (&p.id, &p.version))
-            .chain(m.retained.iter().map(|p| (&p.id, &p.version)))
+            .chain(retained.iter())
         {
             let p = installed
                 .iter()
@@ -775,6 +831,8 @@ impl Updater {
         Ok(())
     }
     pub async fn rollback_family(&self, can_apply: impl Fn() -> bool) -> Result<(), String> {
+        let _packages = crate::plugins::PACKAGE_CHANGE.try_lock()
+            .map_err(|_| "Идёт изменение плагинов")?;
         let _op = self
             .operation
             .try_lock()
@@ -882,6 +940,31 @@ mod tests {
                 files,
             },
         )
+    }
+
+    #[test]
+    fn retained_accepts_newer_catalog_only_and_checks_extra_tree() {
+        let (root, mut pin) = retained_fixture();
+        pin.id = "training".into();
+        let dir = root.join("plugins/training");
+        std::fs::rename(root.join("plugins/vpn"), &dir).unwrap();
+        let plugin = json!({"id":"training", "version":"1.5.0", "main":"plugin"});
+        std::fs::write(dir.join("plugin.json"), plugin.to_string()).unwrap();
+        let pins = std::slice::from_ref(&pin);
+        for (official, source) in [(false, "file"), (true, "author/fork"), (true, crate::PLUGINS_REPO)] {
+            let state = json!({"training":{"official":official,"source":source}});
+            std::fs::write(root.join("plugins.json"), state.to_string()).unwrap();
+            let allowed = source == crate::PLUGINS_REPO;
+            assert_eq!(verify_extra(&root, &plugin).is_ok(), allowed);
+            assert_eq!(verify_retained(&root, pins).is_ok(), allowed);
+        }
+        assert_eq!(verify_retained(&root, pins).unwrap()["training"], "1.5.0");
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink("plugin", dir.join("link")).unwrap();
+            assert!(verify_extra(&root, &plugin).is_err());
+            assert!(verify_retained(&root, pins).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

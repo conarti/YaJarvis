@@ -60,6 +60,8 @@ pub fn command_text(text: &str) -> String {
         .into()
 }
 
+pub(crate) static PACKAGE_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Family firmware does not start computer-control integrations.
 pub fn family_blocked(id:&str,data:&std::path::Path)->bool {
     data.join(jarvis_station::family::CONFIG).exists() && matches!(id,"pc-control"|"wake-pc"|"pc-screen"|"web-browser")
@@ -1399,6 +1401,22 @@ impl Host {
             .and_then(|value| crate::secrets::write_encrypted(&self.data_dir, &self.state_path(), &value, false));
         if let Err(error) = result {
             log::warn!("плагины: не удалось сохранить {}: {error}", self.state_path().display());
+        }
+    }
+
+    pub fn family_package(&self, id: &str, repo: &str, automatic: bool, existing: bool) -> Result<(), &'static str> {
+        if automatic || !valid_id(id) || family_blocked(id, &self.data_dir)
+            || !(repo.is_empty() || repo.eq_ignore_ascii_case(crate::PLUGINS_REPO)) {
+            return Err("В Stable доступны только разрешённые официальные плагины");
+        }
+        let g = self.inner.lock().unwrap();
+        let absent = !g.plugins.contains_key(id) && std::fs::symlink_metadata(self.dir().join(id))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        match g.state.get(id) {
+            Some(st) if st.catalog_official() && !st.removed && !absent => Ok(()),
+            None if absent && !existing => Ok(()),
+            Some(st) if absent && !existing && st.removed && st.catalog_official() => Ok(()),
+            _ => Err("Этот плагин закреплён локальной сборкой Stable"),
         }
     }
 
@@ -3358,4 +3376,10 @@ async fn conditional_section_is_atomic_and_retains_password_and_collection() {
     assert_eq!(saved["secret"],"synthetic-only");
     h.stop_all().await;
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+impl PluginState {
+    pub fn catalog_official(&self) -> bool {
+        self.official && self.source.eq_ignore_ascii_case(crate::PLUGINS_REPO)
+    }
 }

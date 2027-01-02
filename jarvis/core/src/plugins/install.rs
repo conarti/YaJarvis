@@ -733,6 +733,9 @@ impl Host {
             }
             let (items, _) = self.official_catalog(false).await;
             let item = items.iter().find(|item| item["id"] == id);
+            if self.data_dir.join(jarvis_station::family::CONFIG).exists() && item.is_none() {
+                return Err("Плагин не найден в официальном каталоге Stable".into());
+            }
             let tmp_path = self.dir().join(format!("{id}.dl.zip"));
             let _guard = TempFile(tmp_path.clone());
             let archive = download_official(id, item, &tmp_path).await?;
